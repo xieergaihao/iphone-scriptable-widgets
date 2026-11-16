@@ -1,4 +1,4 @@
-// QuickActions Fixed v3
+// QuickActions Fixed v4
 // Medium: широкие кнопки, 3 колонки × 2 ряда.
 // Без заголовка. Все существующие команды сохранены.
 
@@ -59,7 +59,7 @@ const ACTIONS = [
   ["Будильник",    "alarm",       "QA Alarm",     ""],
   ["Перевод",      "character.bubble", "QA Translate", "googletranslate://"],
   ["Таймер",       "timer",       "QA Timer",     ""],
-  ["Домой",        "house",       "QA Home",      SELF + "?action=home"],
+  ["Домой",        "house",       "QA Home",      ""],
   ["Slack себе",   "bubble.left", "QA Slack",
     "https://joom-team.slack.com/archives/D07BHUN4B0U"]
 ];
