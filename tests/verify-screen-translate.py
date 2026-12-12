@@ -27,7 +27,7 @@ def verify(wf):
         elif isinstance(obj, list):
             for v in obj:
                 validate(v)
-    allowed = {"takescreenshot", "extracttextfromimage", "text.combine", "text.replace",
+    allowed = {"takescreenshot", "getitemfromlist", "text.match", "extracttextfromimage", "text.combine", "text.replace",
                "conditional", "showresult", "exit", "text.translate",
                "gettext", "getrichtextfromhtml", "previewdocument"}
     for item in wf["WFWorkflowActions"]:
@@ -50,9 +50,15 @@ def verify(wf):
         actions.append((name, p))
     assert not stack
     names = [name for name, _ in actions]
-    assert names[:2] == ["takescreenshot", "extracttextfromimage"]
+    assert names[:3] == ["takescreenshot", "getitemfromlist", "extracttextfromimage"]
     assert names.count("takescreenshot") == names.count("text.translate") == 1
-    assert actions[1][1]["imageFile"]["Value"]["OutputUUID"] == actions[0][1]["UUID"]
+    assert actions[1][1]["WFInput"]["Value"]["OutputUUID"] == actions[0][1]["UUID"]
+    assert actions[1][1]["WFItemSpecifier"] == "Last Item"
+    for k in ("imageFile", "WFImage"):
+        assert actions[2][1][k]["Value"]["OutputUUID"] == actions[1][1]["UUID"]
+    match = names.index("text.match")
+    assert actions[match+1][1]["WFInput"]["Variable"]["Value"]["OutputUUID"] == actions[match][1]["UUID"]
+    assert actions[match+1][1]["WFCondition"] == 101
     assert names[-3:] == ["gettext", "getrichtextfromhtml", "previewdocument"]
     assert actions[-1][1]["WFQuickLookActionFullScreen"]
     assert actions[-1][1]["WFInput"]["Value"]["OutputUUID"] == actions[-2][1]["UUID"]
@@ -73,7 +79,7 @@ def verify(wf):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "patterns.json"
             path.write_text(json.dumps(rules))
-            subprocess.run(["swift", "-", str(path)], input=ICU, text=True, check=True)
+            subprocess.run(["swift", "-", str(path), actions[match][1]["WFMatchTextPattern"]], input=ICU, text=True, check=True)
 
 
 ICU = r"""
@@ -98,6 +104,10 @@ let cases = [
 for (s,out) in cases {
     let result = try cleanup(s)
     precondition(result == out, result)
+}
+let letters = try NSRegularExpression(pattern:CommandLine.arguments[2])
+for (s,hasText) in [("",false),("  ",false),("14:05 56%",false),("👍",false),("OK",true),("消息",true),("12:30\nПривет",true)] {
+    precondition((letters.firstMatch(in:s,range:NSRange(s.startIndex..., in:s)) != nil) == hasText)
 }
 print("ICU cleanup passed.")
 """

@@ -60,7 +60,10 @@ def screen_workflow():
     # Не обращаемся ни к медиатеке, ни к буферу обмена. Для старого и нового
     # варианта Extract Text from Image задаём один и тот же снимок.
     shot = add("takescreenshot", WFTakeScreenshotIgnoreContextualAssistanceLayers=True)
-    image = ref(shot, "Screenshot")
+    # При видеоповторе iOS вернула два PNG. Первый — чёрный экран
+    # заблокированного телефона, последний — открытое окно. Обычно кадр один.
+    frame = add("getitemfromlist", WFInput=ref(shot, "Screenshot"), WFItemSpecifier="Last Item")
+    image = ref(frame, "Item from List")
     ocr = add("extracttextfromimage", imageFile=image, WFImage=image, contentType="allText",
               AppIntentDescriptor={"BundleIdentifier": "com.apple.VisionAppIntents",
                                    "TeamIdentifier": "0000000000", "Name": "VisionAppIntents",
@@ -73,7 +76,10 @@ def screen_workflow():
     for pattern, replacement in CLEANUP:
         current = replace(current, label, pattern, replacement)
         label = "Updated Text"
-    guard(current, label, empty)
+    # Даже пустой результат Vision может быть объектом Text. До перевода
+    # проверяем, есть ли хотя бы одна буква на любом языке.
+    letters = add("text.match", text=tokentext(current, label), WFMatchTextPattern=r"\A(?s:.*?\p{L})")
+    guard(letters, "Matches", empty)
     # Сохраняем контекст между репликами. В iOS вложенный If в Repeat
     # иногда возвращает пустую коллекцию, даже если распознавание успешно.
     translated = add("text.translate", WFInputText=tokentext(current, label),
