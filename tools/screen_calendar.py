@@ -96,13 +96,14 @@ def calendar_actions(source):
     coincides = add("text.match", "Matches", text=tokens(fmt(previous)),
                     WFMatchTextPattern=tokens(r"\A", key, r"\z"))
     rows.append(condition(same, 0, coincides, WFCondition=100))
-    rows.extend(menu(tokens("На это время уже есть запись\n", event, "\n", key),
+    # Заголовок меню iOS не прокручивается. Список событий показываем в отдельном выборе.
+    rows.extend(menu(tokens("На это время уже есть запись\n", key),
                      ["Открыть запись", "Закрыть"], lambda item:
                      [act(PREFIX + "showincalendar", {"WFEvent": event}), act(PREFIX + "exit", {})]
                      if item == "Открыть запись" else [act(PREFIX + "exit", {})]))
     rows.extend([condition(same, 2), act(PREFIX + "repeat.each", {
         "GroupingIdentifier": loop, "WFControlFlowMode": 2})])
-    rows.extend(menu(tokens("В этот день уже есть события\n", events), ["Выбрать существующее", "Новая встреча"],
+    rows.extend(menu("В этот день уже есть события", ["Выбрать существующее", "Новая встреча"],
                      lambda item: select_event(events, text("Какую запись открыть?"))
                      if item == "Выбрать существующее" else [act(PREFIX + "nothing", {})]))
     rows.append(condition(some, 2))

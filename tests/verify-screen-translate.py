@@ -74,7 +74,8 @@ def verify_assistant(rows, source, translated):
     assert refs(split["text"]) == refs(only(reply, "text.match")["text"]) == [params(reply, "text.replace")[-1]["UUID"]]
     drafts, russian = params(reply, "getitemfromlist"), params(reply, "text.translate")
     assert len(drafts) == len(russian) == 3
-    copy_menu = reply[next(i for i, (n, _) in enumerate(reply) if n == "choosefrommenu"):]
+    menu_index = next(i for i, (n, _) in enumerate(reply) if n == "choosefrommenu")
+    copy_menu = reply[menu_index:]
     options = branches(copy_menu)
     assert options["Отмена"] == [("exit", {})]
     preview = []
@@ -85,7 +86,13 @@ def verify_assistant(rows, source, translated):
         preview.extend([ru["UUID"], draft["UUID"]])
         copy = only(options[f"Скопировать {i}"], "setclipboard")
         assert copy["WFLocalOnly"] is True and copy["WFInput"]["Value"]["OutputUUID"] == draft["UUID"]
-    assert refs(copy_menu[0][1]["WFMenuPrompt"]) == preview
+    assert copy_menu[0][1]["WFMenuPrompt"] == "Какой ответ скопировать?"
+    body, display = reply[menu_index-2:menu_index]
+    assert body[0] == "gettext" and refs(body[1]["WFTextActionText"]) == preview
+    assert body[1]["WFTextActionText"]["Value"]["string"] == "\n\n".join(
+        f"{i}. \ufffc\n\ufffc" for i in range(1, 4))
+    assert display[0] == "previewdocument" and display[1]["WFQuickLookActionFullScreen"]
+    assert display[1]["WFInput"]["Value"]["OutputUUID"] == body[1]["UUID"]
 
     before, after = params(place, "text.match")
     edit = only(place, "ask")
@@ -116,7 +123,7 @@ def verify_assistant(rows, source, translated):
     guard = only(note, "text.match")
     assert guard["WFMatchTextPattern"] == r"\S" and refs(guard["text"]) == [edit["UUID"]]
     save_menu = note[note.index(("text.match", guard))+5:]
-    assert refs(save_menu[0][1]["WFMenuPrompt"]) == [edit["UUID"]]
+    assert save_menu[0][1]["WFMenuPrompt"] == "Сохранить текст?"
     save = branches(save_menu)
     assert save["Отмена"] == [("exit", {})]
     create = only(rows, NOTES)
@@ -168,7 +175,8 @@ def verify(wf):
         actions.append((name, p))
     assert not stack
     names = [name for name, _ in actions]
-    assert names.count("takescreenshot") == names.count("extracttextfromimage") == names.count("previewdocument") == 1
+    assert names.count("takescreenshot") == names.count("extracttextfromimage") == 1
+    assert names.count("previewdocument") >= 2
     end = names.index("previewdocument") + 1
     assistant = actions[end:]
     names, actions = names[:end], actions[:end]

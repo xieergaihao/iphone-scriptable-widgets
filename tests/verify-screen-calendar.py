@@ -32,6 +32,13 @@ for item in actions:
             assert stack[-1] == key
         else:
             assert mode == 2 and stack.pop() == key
+    if name == "choosefrommenu" and p["WFControlFlowMode"] == 0:
+        prompt = p["WFMenuPrompt"]
+        if isinstance(prompt, dict):
+            refs = list(prompt["Value"]["attachmentsByRange"].values())
+            assert len(refs) == 1 and refs[0]["OutputName"] == "Formatted Date"
+        else:
+            assert prompt == "В этот день уже есть события"
     if name == "askllm":
         assert p["WFLLMModel"] == "Apple Intelligence on Device" and not p["WFAllowWebSearch"]
     if name == "getupcomingevents":

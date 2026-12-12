@@ -81,7 +81,10 @@ class Branch(list):
                              WFItemSpecifier="Item At Index", WFItemIndex=i)
             choices[f"Скопировать {i}"] = draft
             preview.extend([f"{i}. ", self.russian(draft), "\n", draft, "\n\n"])
-        self.extend(menu(tokens(*preview[:-1]), [*choices, CANCEL], lambda item: stop() if item == CANCEL else [
+        # iOS does not scroll long menu prompts and can hide every choice.
+        body = self.add("gettext", "Text", WFTextActionText=tokens(*preview[:-1]))
+        self.append(act(P + "previewdocument", {"WFInput": body, "WFQuickLookActionFullScreen": True}))
+        self.extend(menu("Какой ответ скопировать?", [*choices, CANCEL], lambda item: stop() if item == CANCEL else [
             act(P + "setclipboard", {"WFInput": choices[item], "WFLocalOnly": True}), *stop()]))
 
     def explain(self, source):
@@ -110,7 +113,7 @@ class Branch(list):
                              "AppIntentDescriptor": {"BundleIdentifier": "com.apple.Notes",
                                 "AppIntentIdentifier": "CreateNoteLinkAction",
                                 "TeamIdentifier": "0000000000", "Name": "Notes"}})
-        self.extend(menu(tokens(edited), [SAVE, CANCEL], lambda item: [create, *stop()] if item == SAVE else stop()))
+        self.extend(menu("Сохранить текст?", [SAVE, CANCEL], lambda item: [create, *stop()] if item == SAVE else stop()))
 
 
 def assistant_actions(source, translated):
