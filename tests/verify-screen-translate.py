@@ -63,7 +63,8 @@ def verify(wf):
     assert actions[-1][1]["WFQuickLookActionFullScreen"]
     assert actions[-1][1]["WFInput"]["Value"]["OutputUUID"] == actions[-2][1]["UUID"]
     assert actions[-2][1]["WFHTML"]["Value"]["OutputUUID"] == actions[-3][1]["UUID"]
-    assert "22pt" in actions[-3][1]["WFTextActionText"]["Value"]["string"]
+    style = actions[-3][1]["WFTextActionText"]["Value"]["string"]
+    assert "font-size:36pt" in style and "margin:0 24pt 19pt" in style
     tr = names.index("text.translate")
     assert actions[tr][1]["WFSelectedLanguage"] == "ru_RU"
     target = actions[tr][1]['WFInputText']['Value']['attachmentsByRange']['{0, 1}']

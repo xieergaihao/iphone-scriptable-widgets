@@ -21,7 +21,7 @@ CLEANUP = [
 HTML_START = (
     '<html><head><meta charset="utf-8"><style>'
     'body{margin:0;font-family:-apple-system,Helvetica,Arial,sans-serif}'
-    'p{font-size:22pt;line-height:1.32;margin:0 0 15pt;overflow-wrap:anywhere}'
+    'p{font-size:36pt;line-height:1.24;margin:0 24pt 19pt;overflow-wrap:anywhere}'
     '</style></head><body><p>'
 )
 HTML_END = '</p></body></html>'
