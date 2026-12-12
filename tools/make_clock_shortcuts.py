@@ -95,11 +95,17 @@ def alarm_actions():
     # И пресеты, и ручной ввод дают время HH:mm. Ищем только свои одноразовые
     # будильники, не меняя расписания, названия и звуки других будильников.
     actions = menu(LABEL, ALARMS, alarm_body)
-    selected, split, hour, minute, found = U(), U(), U(), U(), U()
+    selected = U()
     actions[-1]["WFWorkflowActionParameters"]["UUID"] = selected
-    actions.append(act("is.workflow.actions.text.split", {
-        "UUID": split, "text": tokentext(selected, "Menu Result"),
-        "WFTextSeparator": "Custom", "WFTextCustomSeparator": ":"}))
+    return actions + alarm_for_time(tokentext(selected, "Menu Result"))
+
+
+def alarm_for_time(selected_time, on_enabled=()):
+    """Общий поиск для меню Часов и для уже выбранного в виджете HH:mm."""
+    split, hour, minute, found = U(), U(), U(), U()
+    actions = [act("is.workflow.actions.text.split", {
+        "UUID": split, "text": selected_time,
+        "WFTextSeparator": "Custom", "WFTextCustomSeparator": ":"})]
     for uid, which in [(hour, "First Item"), (minute, "Last Item")]:
         actions.append(act("is.workflow.actions.getitemfromlist", {
             "UUID": uid, "WFInput": ref(split, "Split Text"), "WFItemSpecifier": which}))
@@ -123,6 +129,7 @@ def alarm_actions():
                                                "WFInput": ref(found, "Alarms")}),
         condition(once, 0, variable("Repeat Item", "repeats"), WFCondition=4, WFNumberValue=0),
         condition(enabled, 0, variable("Repeat Item", "enabled"), WFCondition=4, WFNumberValue=1),
+        *on_enabled,
         act("is.workflow.actions.exit", {}),
         condition(enabled, 2),
         act("is.workflow.actions.setvariable", {"WFVariableName": candidate, "WFInput": variable("Repeat Item")}),
@@ -131,7 +138,7 @@ def alarm_actions():
         condition(reuse, 0, variable(candidate), WFCondition=100),
         clock_action("ToggleAlarm", alarm=variable(candidate), operation="turn", state=True, ShowWhenRun=False),
         condition(reuse, 1),
-        clock_action("CreateAlarm", dateComponents=tokentext(selected, "Menu Result"),
+        clock_action("CreateAlarm", dateComponents=selected_time,
                      name=text(LABEL), allowsSnooze=True, ShowWhenRun=False),
         condition(reuse, 2),
     ]

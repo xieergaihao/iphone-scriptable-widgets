@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open the four existing widget menus over SpringBoard, with a fixed allowlist."""
+"""Legacy QA Menu links. Keep Shortcuts in the foreground until the child finishes."""
 from make_clock_shortcuts import U, act, build, condition, menu, ref, text, workflow
 from assistant_text import tokens
 
@@ -19,7 +19,6 @@ def home_workflow():
     labels = {label: key for key, (label, _) in ROUTES.items()}
     # A manual launch shows a chooser. A widget supplies a single exact key.
     rows = [
-        act(P + "returntohomescreen", {}),
         act(P + "gettext", {"UUID": incoming, "WFTextActionText": tokens(source)}),
         condition(empty, 0, ref(incoming, "Text"), WFCondition=101),
         *menu("Что открыть?", list(labels), lambda label: [
@@ -36,9 +35,11 @@ def home_workflow():
             condition(group, 0, ref(chosen, "If Result"), WFCondition=4, WFConditionalActionString=key),
             act(P + "nothing", {}),
             act(P + "runworkflow", {"WFWorkflow": {"workflowName": target}, "UUID": U()}),
-            act(P + "exit", {}),
-            condition(group, 2),
         ])
+        # Don't hide a pending prompt or dismiss the Maps app opened by QA Home.
+        if key != "home":
+            rows.append(act(P + "returntohomescreen", {}))
+        rows.extend([act(P + "exit", {}), condition(group, 2)])
     rows.append(act(P + "showresult", {"Text": text("Неизвестная кнопка. Обнови виджет через Updater.")}))
     wf = workflow(rows, 59511, 463140863)
     wf.update(WFWorkflowInputContentItemClasses=["WFStringContentItem"], WFWorkflowHasShortcutInputVariables=True)

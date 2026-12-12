@@ -4,7 +4,7 @@ import argparse
 from make_clock_shortcuts import U, act, ref, tokentext, condition, workflow, build
 
 
-def find_vpn(uid, names=(), first=False):
+def find_vpn(uid, names=(), first=False, *, exact=False):
     params = {"UUID": uid, "WFContentItemInputParameter": "Library"}
     if names:
         params["WFContentItemFilter"] = {
@@ -13,7 +13,7 @@ def find_vpn(uid, names=(), first=False):
                 "WFActionParameterFilterPrefix": 0,  # Любое из имён
                 "WFContentPredicateBoundedDate": False,
                 "WFActionParameterFilterTemplates": [
-                    {"Operator": 99, "Property": "Name", "Removable": True, "Values": {"String": name}}
+                    {"Operator": 4 if exact else 99, "Property": "Name", "Removable": True, "Values": {"String": name}}
                     for name in names
                 ],
             },

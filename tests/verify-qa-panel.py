@@ -1,0 +1,172 @@
+"""Simulate the panel plist with fake Scriptable replies, Clock and VPN profiles."""
+import json
+import plistlib
+import re
+import sys
+from datetime import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from make_clock_shortcuts import act, alarm_for_time
+from make_qa_panel import P, SCRIPTABLE, panel_workflow
+
+
+def normalized(actions):
+    ids = {}
+    return re.sub(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}",
+                  lambda m: ids.setdefault(m[0], str(len(ids))), json.dumps(actions, sort_keys=True))
+
+
+def prepare(wf):
+    assert wf["WFWorkflowHasShortcutInputVariables"]
+    assert wf["WFWorkflowInputContentItemClasses"] == ["WFStringContentItem"]
+    actions = wf["WFWorkflowActions"]
+    steps = [(a["WFWorkflowActionIdentifier"].removeprefix(P), a["WFWorkflowActionParameters"]) for a in actions]
+    assert [op for op, _ in steps[:4]] == ["gettext", SCRIPTABLE + "ParameterizedRunScriptIntent",
+                                          "gettext", SCRIPTABLE + "RefreshAllWidgetsIntent"]
+    for i, (op, _) in enumerate(steps):
+        if op == "returntohomescreen":
+            assert steps[i+1] == ("exit", {}), "The workflow must stop immediately after going Home"
+    # verify-alarm.py exercises the shared lookup. Compare its complete structure, then stub it.
+    i = next(i for i, (op, _) in enumerate(steps) if op == "text.split")
+    token = steps[i][1]["text"]
+    clock = alarm_for_time(token, on_enabled=[act(P+"returntohomescreen", {})])
+    assert normalized(actions[i:i+len(clock)]) == normalized(clock)
+    steps[i:i+len(clock)] = [("clock", {"time": token})]
+    return steps
+
+
+def simulate(steps, choice, answer=None, profiles=()):
+    out, trace, active, result = {}, [], [], None
+    incoming = "" if choice == "ready" else "opaque"
+
+    def resolve(token):
+        if not isinstance(token, dict):
+            return token
+        v = token["Value"]
+        if token["WFSerializationType"] == "WFTextTokenAttachment":
+            return out[v["OutputUUID"]]
+        assert token["WFSerializationType"] == "WFTextTokenString"
+        s = v["string"]
+        for key, ref in v["attachmentsByRange"].items():
+            assert key == "{%d, 1}" % s.index("\ufffc")
+            s = s.replace("\ufffc", incoming if ref["Type"] == "ExtensionInput" else out[ref["OutputUUID"]])
+        return s
+
+    for op, p in steps:
+        if op == "conditional":
+            mode, group = p["WFControlFlowMode"], p["GroupingIdentifier"]
+            if mode == 0:
+                take = False
+                if all(flag for _, flag in active):
+                    v, code = resolve(p["WFInput"]["Variable"]), p["WFCondition"]
+                    assert code in (100, 2, 4)
+                    want = p.get("WFNumberValue", p.get("WFConditionalActionString"))
+                    take = bool(v) if code == 100 else v > want if code == 2 else v == want
+                active.append((group, take))
+            else:
+                prior, taken = active.pop()
+                assert prior == group and mode in (1, 2)
+                if mode == 1:
+                    active.append((group, not taken))
+        if not all(flag for _, flag in active):
+            continue
+        if op == "gettext":
+            result = resolve(p["WFTextActionText"])
+        elif op == SCRIPTABLE + "ParameterizedRunScriptIntent":
+            assert p["fileName"] == "QuickActions" and not p["runInApp"] and not p["ShowWhenRun"]
+            assert resolve(p["parameter"]) == "qa-panel:" + incoming
+            result = choice
+        elif op == SCRIPTABLE + "RefreshAllWidgetsIntent":
+            assert not p["ShowWhenRun"]
+        elif op == "text.match":
+            assert p["WFMatchTextCaseSensitive"]
+            result = re.search(p["WFMatchTextPattern"].replace(r"\z", r"\Z"), resolve(p["text"]))
+        elif op == "text.replace":
+            result = resolve(p["WFInput"]).replace(p["WFReplaceTextFind"], p["WFReplaceTextReplace"])
+        elif op in ("ask", "choosefromlist"):
+            if op == "ask":
+                trace.append(p["WFInputType"])
+                result = answer
+            else:
+                assert not p["WFChooseFromListActionSelectMultiple"] and resolve(p["WFInput"]) == profiles
+                trace.append("list")
+                if answer is not None:
+                    result = [profiles[answer]]
+            if answer is None:
+                return trace
+        elif op == "format.date":
+            assert p["WFDateFormatStyle"] == "Custom" and p["WFDateFormat"] == "HH:mm"
+            result = time.fromisoformat(resolve(p["WFDate"])).strftime("%H:%M")
+        elif op == "clock":
+            trace.append("alarm/" + resolve(p["time"]))
+        elif op == "timer.start":
+            qty = p["WFDuration"]["Value"]
+            assert qty["Unit"] == "min"
+            trace.append("timer/" + str(resolve(qty["Magnitude"])))
+        elif op == "filter.vpns":
+            assert not p.get("WFContentItemLimitEnabled") and p["WFContentItemInputParameter"] == "Library"
+            result = profiles
+            if "WFContentItemFilter" in p:
+                row, = p["WFContentItemFilter"]["Value"]["WFActionParameterFilterTemplates"]
+                assert row["Property"] == "Name" and row["Operator"] == 4
+                result = [name for name in profiles if name == row["Values"]["String"]]
+        elif op == "count":
+            assert p["WFCountType"] == "Items"
+            result = len(resolve(p["Input"]))
+        elif op == "vpn.set":
+            assert p["WFVPNOperation"] == "Toggle"
+            name, = resolve(p["WFVPN"])
+            trace.append("vpn/" + name)
+        elif op == "returntohomescreen":
+            trace.append("home")
+        elif op == "showresult":
+            trace.append(resolve(p["Text"]))
+        elif op == "exit":
+            return trace
+        else:
+            assert op in ("conditional", "nothing"), op
+        if "UUID" in p:
+            out[p["UUID"]] = result
+    raise AssertionError("Workflow did not stop")
+
+
+def check(wf):
+    steps = prepare(wf)
+    def run(*args, **kwargs):
+        return simulate(steps, *args, **kwargs)
+    message, = run("ready")
+    assert "QuickActions" in message
+    profiles = ["Office", "Happ Plus", "Sota Connect"]
+    groups = {"alarm": "08:00 08:40 09:30 18:00 19:00 20:00 21:00 22:00 23:00".split(),
+              "timer": "5 10 15 20 25 30 45 60 90".split(), "vpn": profiles[1:]}
+    for group, presets in groups.items():
+        for value in presets + ["other"]:
+            route = group + "/" + value
+            message, last = run("demo/" + route)
+            assert last == "home"
+            assert "Ничего не изменено" in message and (value if value != "other" else "ручной выбор") in message
+            if value != "other":
+                assert run(route, profiles=profiles) == [route, "home"]
+    for when in ("00:07", "08:40", "23:59"):
+        assert run("alarm/other", when) == ["Time", "alarm/" + when, "home"]
+    assert run("timer/other", 17) == ["Number", "timer/17", "home"]
+    assert run("alarm/other") == ["Time"] and run("timer/other") == ["Number"]
+    for minutes in (0, -1):
+        assert run("timer/other", minutes) == ["Number", "Укажи число минут больше нуля."]
+    for name in profiles[1:]:
+        for saved in ([], [name + " HK"], [name, name], ["Office"]):
+            message, = run("vpn/" + name, profiles=saved)
+            assert "однозначно" in message
+    assert run("vpn/other", 0, profiles) == ["list", "vpn/Office", "home"]
+    assert run("vpn/other", profiles=["Office"]) == ["list"]
+    assert "нет доступных" in run("vpn/other")[0]
+    for invalid in ("", "expired", "timer/0", "timer/100", "alarm/08:41", "alarm/08:40\n", "vpn/Office"):
+        message, = run(invalid, profiles=profiles)
+        assert "устарел" in message
+    print("QA Panel passed: 23 live/demo routes, custom inputs, exact VPN matching, cancellation, unknowns and final Home.")
+
+
+check(panel_workflow())
+for filename in sys.argv[1:]:
+    check(plistlib.loads(Path(filename).read_bytes()))

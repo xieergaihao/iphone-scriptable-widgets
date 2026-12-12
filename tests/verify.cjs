@@ -97,23 +97,17 @@ check('Octopus zero entry tap is not saved',()=>{assert.equal(ctx.ingest({amount
 check('Octopus merchant with digits',()=>{const p=parse('Octopus','HK$35.00 for 7-Eleven. Your new balance is HK$65.00.');assert.equal(p.status,'expense');assert.equal(p.merchant,'7-Eleven')});
 check('Empty automation input is not saved',()=>{assert.equal(ctx.ingest(''),'Пусто: не записано');assert.equal(ctx.ingest({source:'Mox',message:''}),'Пусто: не записано')});
 check('QuickActions direct URL overrides shortcut',()=>{const src=quick;nodes.length=0;vm.runInNewContext('(async()=>{'+src+'})()',mock);const tiles=nodes.filter(n=>n.size?.height===61&&n.size?.width===104);assert.equal(tiles[1].url,'shortcuts://run-shortcut?name=QA%20Alarm');assert(tiles[5].url.startsWith('https://joom-team.slack.com/'));assert(tiles[0].url.startsWith('shortcuts://run-shortcut?name=QA%20'))});
-check('QuickActions desktop menu is local and opt-in for four tiles',()=>{
-  function urls(setting) {
-    const local = {
-      documentsDirectory:()=>'/local', joinPath:(dir,name)=>dir+'/'+name,
-      fileExists:name=>name==='/local/qa-desktop-menu.txt' && setting!==undefined,
-      readString:()=>setting
-    };
-    nodes.length=0;
-    vm.runInNewContext('(async()=>{'+quick+'})()', {...mock,FileManager:{local:()=>local}});
-    return nodes.filter(n=>n.size?.height===61 && n.size?.width===104).map(t=>t.url);
-  }
-  const defaults=urls();
-  for (const val of ['0','bad','']) assert.deepEqual(urls(val),defaults);
-  const expected=defaults.slice();
-  for (const [index,input] of [[0,'vpn'],[1,'alarm'],[3,'timer'],[4,'home']])
-    expected[index]='shortcuts://run-shortcut?name=QA%20Menu&input=text&text='+input;
-  assert.deepEqual(urls('1'),expected);
+check('QuickActions ignores the retired QA Menu flag',()=>{
+  const local = {
+    documentsDirectory:()=>'/local', joinPath:(dir,name)=>dir+'/'+name,
+    fileExists:name=>name==='/local/qa-desktop-menu.txt', readString:()=>'1'
+  };
+  nodes.length=0;
+  vm.runInNewContext('(async()=>{'+quick+'})()', {...mock,Script:{...mock.Script,name:()=>'QuickActions'},
+    FileManager:{local:()=>local}});
+  const links = nodes.filter(n=>n.size?.height===61&&n.size?.width===104).map(t=>t.url);
+  assert.deepEqual([0,1,3,4].map(i=>links[i]), ['VPN','Alarm','Timer','Home'].map(name=>
+    'shortcuts://run-shortcut?name=QA%20'+name));
 });
 check('Publication contains no personal balance or credential patterns',()=>{for(const s of [spend,quick]){assert(!s.includes('954.40'));assert(!/gh[pousr]_[A-Za-z0-9]+|github_pat_|xox[baprs]-|sk-[A-Za-z0-9]{20,}|BEGIN .*PRIVATE KEY/.test(s))}});
 console.log(`${checks} checks passed; both scripts parse. iPhone runtime and rendering still require device verification.`);

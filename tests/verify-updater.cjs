@@ -13,11 +13,13 @@ const oldCN = header + cn + '\n// previous';
 const oldRegular = regular + '\n// previous';
 const sha = '1'.repeat(40);
 
-async function update(initial = {}, failure, choice, setting) {
+async function update(initial = {}, failure, choice, setting, interactive=true) {
   const files = { 'Updater.js': updater, ...initial };
   const writes = [];
   const state = { 'updater-state.json': '{"sha":"previous"}' };
   const pref = 'qa-desktop-menu.txt';
+  const session = 'qa-panel-v1.json';
+  state[session] = 'pending';
   if (setting !== undefined) state[pref] = setting;
   const answers = Array.isArray(choice) ? [...choice] : [choice];
   const cloud = {
@@ -36,6 +38,7 @@ async function update(initial = {}, failure, choice, setting) {
     documentsDirectory: () => '/local',
     fileExists: name => Object.hasOwn(state, name),
     readString: name => state[name],
+    remove(name) { assert.equal(name, session); delete state[name]; },
     joinPath: (_, name) => name,
     writeString(name, value) { state[name] = value; }
   };
@@ -52,11 +55,13 @@ async function update(initial = {}, failure, choice, setting) {
   await vm.runInNewContext('(async()=>{\n' + updater + '\n})()', {
     FileManager: { iCloud: () => cloud, local: () => local },
     module: { filename: 'Updater.js' }, Request, config: { runsInApp: choice !== undefined },
+    Device: { systemVersion: () => '27.2' },
+    ListWidget: class { addStack(){ return interactive ? {setAction(){}} : {}; } },
     Alert: class { addAction() {} addCancelAction() {} async presentSheet() { return answers.shift(); } },
     Safari: { open(value) { url = value; } },
     Script: { setShortcutOutput(value) { report = value; }, complete() {} }
   });
-  return { files, writes, report, url, setting: state[pref], installed: JSON.parse(state['updater-state.json']).sha };
+  return { files, writes, report, url, setting: state[pref], session:state[session], installed: JSON.parse(state['updater-state.json']).sha };
 }
 
 (async () => {
@@ -66,14 +71,23 @@ async function update(initial = {}, failure, choice, setting) {
   }
   assert.equal((await update({},undefined,-1)).url, undefined);
   const download = await update({}, undefined, [4, 0]);
-  assert.equal(decodeURIComponent(download.url), 'https://raw.githubusercontent.com/xieergaihao/iphone-scriptable-widgets/'+sha+'/Shortcuts/QA Menu.shortcut');
+  assert.equal(decodeURIComponent(download.url), 'https://raw.githubusercontent.com/xieergaihao/iphone-scriptable-widgets/'+sha+'/Shortcuts/QA Panel.shortcut');
   assert.equal(download.setting, undefined);
-  for (const [choice, before, after] of [[1,undefined,'1'],[2,'1','0'],[-1,'1','1'],[-1,undefined,undefined]]) {
+  assert.equal(download.session,'pending');
+  for (const [choice, before, after] of [[1,undefined,'demo-v1'],[2,'demo-v1','panel-v1'],[3,'panel-v1','0'],
+    [3,'1','0'],[1,'demo-v1','demo-v1'],[-1,'1','1'],[-1,undefined,undefined]]) {
     const result = await update({}, undefined, [4, choice], before);
     assert.equal(result.setting, after);
+    assert.equal(result.session,before===after?'pending':undefined);
     assert.equal(result.url, undefined);
     assert.equal(result.installed, sha);
     assert(!Object.hasOwn(result.files, 'qa-desktop-menu.txt'));
+  }
+  for(const [initial,interactive] of [[{},false],[{'W.js':read('QuickActions/QuickActions.js')},true]]) {
+    const off=await update(initial,undefined,[4,0],'panel-v1',interactive);
+    assert.equal(off.setting,'0');
+    assert.equal(off.session,undefined);
+    assert.equal(off.url,undefined);
   }
   const first = await update();
   assert.equal(first.files['SpendWidget.js'], regular);

@@ -1,4 +1,4 @@
-// Updater v5.4: ставит свежие скрипты из GitHub.
+// Updater v5.5: ставит свежие скрипты из GitHub.
 // Находит скрипт по содержимому, а не только по имени:
 // если QuickActions у тебя лежит как «Untitled Script», обновит его.
 // Историю расходов не трогает.
@@ -138,21 +138,34 @@ function downloadShortcut(name) {
 async function desktopMenuSettings() {
   const local = FileManager.local();
   const path = local.joinPath(local.documentsDirectory(), "qa-desktop-menu.txt");
+  const session = local.joinPath(local.documentsDirectory(), "qa-panel-v1.json");
+  const installed = fm.joinPath(dir, "QuickActions.js");
+  let supported = false;
+  try {
+    supported = fm.fileExists(installed) && fm.readString(installed).includes('const SESSION = "qa-panel-v1.json"') &&
+      parseInt(Device.systemVersion(), 10) >= 17 && typeof new ListWidget().addStack().setAction === "function";
+  } catch (_) {}
   const menu = new Alert();
-  menu.title = "Меню на рабочем столе";
-  const enabled = local.fileExists(path) && local.readString(path) === "1";
-  menu.message = (enabled ? "Включено." : "Выключено.") +
-    " Сначала добавь QA Menu в «Команды». Только после установки включи эту настройку для будильника, VPN, таймера и кнопки «Домой». Изменения появятся при обновлении виджета.";
-  menu.addAction("Скачать QA Menu");
-  menu.addAction("Включить");
-  menu.addAction("Выключить");
+  menu.title = "Меню внутри виджета";
+  const current = local.fileExists(path) ? local.readString(path) : "0";
+  const status = current === "demo-v1" ? "Тест." : current === "panel-v1" ? "Включено." : "Выключено.";
+  menu.message = status + (supported
+    ? " Добавь QA Panel в «Команды». Для проверки выбери тест и дождись пометки «тест» на кнопках. Старые кнопки ещё могут сработать."
+    : " Проверь обновление QuickActions, имя скрипта, iOS 17+ и Scriptable 1.8+.");
+  if (supported) {
+    menu.addAction("Скачать QA Panel");
+    menu.addAction("Тест без изменений");
+    menu.addAction("Включить");
+  }
+  menu.addAction("Вернуть прямой запуск");
   menu.addCancelAction("Отмена");
   const choice = await menu.presentSheet();
-  if (choice === 0) downloadShortcut("QA Menu");
-  if (choice === 1 || choice === 2) {
-    const next = choice === 1 ? "1" : "0";
-    if ((choice === 1) !== enabled) local.writeString(path, next);
-  }
+  if (choice < 0) return;
+  if (supported && choice === 0) return downloadShortcut("QA Panel");
+  const next = supported ? [null, "demo-v1", "panel-v1", "0"][choice] : "0";
+  if (!next || current === next) return;
+  if (local.fileExists(session)) local.remove(session);
+  local.writeString(path, next);
 }
 
 if (config.runsInApp) {
@@ -163,7 +176,7 @@ if (config.runsInApp) {
     "\n\nКоманды добавляются отдельно. При обновлении выбери «Заменить».";
   const names = ["QA Alarm", "QA VPN", "Перевод экрана", "Ответ голосом"];
   names.forEach(name => a.addAction("Скачать " + name));
-  a.addAction("Меню на рабочем столе");
+  a.addAction("Меню внутри виджета");
   a.addCancelAction("Готово");
   const choice = await a.presentSheet();
   if (choice >= 0 && choice < names.length) {

@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""QA Panel executes one choice already made in the Scriptable widget."""
+import re
+from contextlib import contextmanager
+
+from assistant_text import tokens
+from make_clock_shortcuts import (
+    ALARMS, TIMERS, U, act, alarm_body, alarm_for_time, build, condition, ref, text, timer, workflow
+)
+from make_vpn_shortcut import find_vpn, select_one, toggle
+
+NAME = "QA Panel"
+P = "is.workflow.actions."
+SCRIPTABLE = "dk.simonbs.Scriptable."
+PROFILES = ("Sota Connect", "Happ Plus")
+
+
+def panel_workflow():
+    rows = []
+    source = {"Value": {"Type": "ExtensionInput"}, "WFSerializationType": "WFTextTokenAttachment"}
+
+    def add(op, label, **params):
+        uid = U()
+        rows.append(act(P + op, {"UUID": uid, **params}))
+        return ref(uid, label)
+
+    @contextmanager
+    def when(subject, code=100, **comparison):
+        group = U()
+        rows.append(condition(group, 0, subject, WFCondition=code, **comparison))
+        yield
+        rows.append(condition(group, 2))
+
+    def stop(message=None):
+        if message:
+            rows.append(act(P + "showresult", {"Text": text(message) if isinstance(message, str) else message}))
+        rows.append(act(P + "exit", {}))
+
+    def finish():
+        # No UI, nested workflow or further side effects after this transition.
+        rows.append(act(P + "returntohomescreen", {}))
+        stop()
+
+    def matches(pattern):
+        return add("text.match", "Matches", text=tokens(choice), WFMatchTextPattern=pattern,
+                   WFMatchTextCaseSensitive=True)
+
+    def need_one(found, message):
+        count = add("count", "Count", Input=ref(found, "Found VPNs"), WFCountType="Items")
+        group = U()
+        rows.extend([condition(group, 0, count, WFCondition=4, WFNumberValue=1),
+                     act(P + "nothing", {}), condition(group, 1)])
+        stop(message)
+        rows.append(condition(group, 2))
+
+    # URLs contain a single opaque ID. Only Scriptable can resolve it against
+    # the current local panel. No pasted shortcut name, profile or time is run.
+    request = add("gettext", "Text", WFTextActionText=tokens("qa-panel:", source))
+    result = U()
+    rows.append(act(SCRIPTABLE + "ParameterizedRunScriptIntent", {
+        "UUID": result, "fileName": "QuickActions", "parameter": request,
+        "runInApp": False, "ShowWhenRun": False}))
+    choice = add("gettext", "Text", WFTextActionText=tokens(ref(result, "Result")))
+    rows.append(act(SCRIPTABLE + "RefreshAllWidgetsIntent", {"ShowWhenRun": False}))
+
+    with when(choice, 4, WFConditionalActionString="ready"):
+        stop("Связь с QuickActions есть. Для выбора открой виджет на домашнем экране.")
+
+    with when(matches(r"\Ademo/")):
+        label = choice
+        for prefix, replacement in (("alarm", "Будильник · "), ("timer", "Таймер, мин · "), ("vpn", "VPN · ")):
+            label = add("text.replace", "Updated Text", WFInput=tokens(label),
+                        WFReplaceTextFind="demo/" + prefix + "/", WFReplaceTextReplace=replacement)
+        label = add("text.replace", "Updated Text", WFInput=tokens(label),
+                    WFReplaceTextFind="other", WFReplaceTextReplace="ручной выбор")
+        rows.append(act(P + "showresult", {"Text": tokens(label, "\nПроверка прошла. Ничего не изменено.")}))
+        finish()
+
+    # Share the exact one-off alarm lookup, including the enabled/duplicate path.
+    allowed = "|".join(re.escape(t) for t in ALARMS if t != "Другое…")
+    with when(matches(r"\Aalarm/(?:" + allowed + r"|other)\z")):
+        group, selected = U(), U()
+        rows.append(condition(group, 0, choice, WFCondition=4, WFConditionalActionString="alarm/other"))
+        rows.extend(alarm_body("Другое…"))
+        rows.append(condition(group, 1))
+        add("text.replace", "Updated Text", WFInput=tokens(choice),
+            WFReplaceTextFind="alarm/", WFReplaceTextReplace="")
+        end = condition(group, 2)
+        end["WFWorkflowActionParameters"]["UUID"] = selected
+        rows.append(end)
+        rows.extend(alarm_for_time(tokens(ref(selected, "If Result")),
+                                   on_enabled=[act(P + "returntohomescreen", {})]))
+        finish()
+
+    for minutes in ["5"] + [t.split()[0] for t in TIMERS if t != "Другое…"]:
+        with when(choice, 4, WFConditionalActionString="timer/" + minutes):
+            rows.append(timer(minutes))
+            finish()
+    with when(choice, 4, WFConditionalActionString="timer/other"):
+        minutes = add("ask", "Provided Input", WFAskActionPrompt="Сколько минут?", WFInputType="Number")
+        with when(minutes, 2, WFNumberValue=0):
+            rows.append(timer(minutes))
+            finish()
+        stop("Укажи число минут больше нуля.")
+
+    for profile in PROFILES:
+        with when(choice, 4, WFConditionalActionString="vpn/" + profile):
+            found = U()
+            # A provider substring could also select a different saved profile.
+            rows.append(find_vpn(found, [profile], exact=True))
+            need_one(found, f"Не удалось однозначно найти «{profile}». Открой VPN → Все.")
+            rows.append(toggle(found, "Found VPNs"))
+            finish()
+    with when(choice, 4, WFConditionalActionString="vpn/other"):
+        found = U()
+        rows.append(find_vpn(found))
+        count = add("count", "Count", Input=ref(found, "Found VPNs"), WFCountType="Items")
+        with when(count, 2, WFNumberValue=0):
+            rows.extend(select_one(found, U()))
+            finish()
+        stop("На устройстве нет доступных профилей VPN.")
+
+    stop("Выбор устарел или уже выполнен. Открой меню заново в виджете QuickActions.")
+    wf = workflow(rows, 59511, 463140863)
+    wf.update(WFWorkflowInputContentItemClasses=["WFStringContentItem"],
+              WFWorkflowHasShortcutInputVariables=True)
+    return wf
+
+
+if __name__ == "__main__":
+    build(NAME, panel_workflow())
