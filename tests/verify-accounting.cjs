@@ -488,3 +488,105 @@ test('A stale preview cannot archive a changed queue or a broken journal', () =>
   assert.throws(()=>ctx.applyCleanup(ctx.cleanupPlan()));
   assert.equal(ctx.cleanupPlan().archived,0);
 });
+
+test('Only empty legacy Octopus Wallet payloads can be hidden', () => {
+  const {ctx} = setup();
+  const check = (patch, src='Octopus') => ctx.isEmptyWalletJSON(JSON.stringify({amount:'',card:'',merchant:'',...patch}),src);
+  assert(check({})); assert(check({source:'Octopus'},'Unknown')); assert(check({amount:'  ',message:''}));
+  for(const patch of [{source:'Mox'}, {amount:'0'}, {amount:0}, {amount:'HKD 7'}, {card:'Train'}, {merchant:'Cafe'},
+    {message:'Transfer'}, {transactionId:'abc'}, {details:{fee:2}}, {currency:'HKD'}]) assert(!check(patch));
+  assert(!check({},'Mox'));
+  for(const v of ['{}','[{}]','{','null','not JSON',null]) assert.equal(ctx.isEmptyWalletJSON(v,'Octopus'),false);
+});
+
+test('Mox administrative notices do not hide movements, deposits, fees or mixed messages', () => {
+  const {ctx} = setup();
+  const notices = ['You haven’t changed your passcode in months', 'Mox Invest monthly statement is ready',
+    'Upgrade your app now. Tap here for details', 'Watch out for fake staff and phishing messages',
+    'Scheduled maintenance of FPS services', 'FPS services temporarily unavailable', 'Discover Money Safe',
+    'Please update your profile', 'Upload supporting documents', 'Pick your cashback category',
+    'Apply for Mox Credit', 'A new payment recipient has been registered', 'Bonus interest rate for Deposit Mission'];
+  for (const msg of notices) {
+    assert.equal(ctx.moxService(msg),true,msg);
+    for(const extra of ['You received money','Transfer sent','A time deposit was opened','Your fee was waived',
+      'Refund processed','Payment completed','You spent HKD 10','到账','Комиссия списана'])
+      assert.equal(ctx.moxService(msg+'. '+extra),false,msg+' / '+extra);
+  }
+  for(const msg of ['Tap here', 'Mox Credit', 'Your Deposit Mission', 'Credit of HKD 30. Tap here', 'Money Safe HK$12.50',
+    'Money Safe withdrawal', 'Mox Invest monthly statement is ready, deposit matured', 'Update your profile. Commission due'])
+    assert.equal(ctx.moxService(msg),false,msg);
+});
+
+test('Mox transfers and term maturity stay in the journal while real card purchases are protected', () => {
+  const {ctx} = setup();
+  const messages = ['💸 You transferred HKD10.99 to Demo successfully.', '💰❤️ TEST*** sent HKD35 to you!', '⏳ Your 6-month time deposit has matured. We have transferred the funds.'];
+  for(const raw of messages){
+    const e = ctx.createEvent({source:'Mox',raw},new Date(day+'T11:10:00'));
+    assert.equal(e.status,'ignored',raw);
+    assert.equal(ctx.isJunk(e),false);
+    ctx.saveEvent({...e,status:'review'});
+    for (const text of [raw+' Refund received',raw+' Fee charged',raw+' You spent HKD 8 at Market'])
+      assert.equal(ctx.bankMovement('Mox',text),null);
+  }
+  assert.equal(ctx.loadMonth(day).events.length,3);
+  assert.equal(ctx.reviewQueue(day).length,0);
+  const e=ctx.createEvent({source:'Octopus',raw:JSON.stringify({amount:'',source:'Octopus',card:'',merchant:''})},new Date(day+'T10:00:00'));
+  ctx.saveEvent({...e,status:'review'});
+  assert.equal(ctx.cleanupPlan().junk.length,1);
+});
+
+test('Only a settled Mox credit with a unique prior purchase can be subtracted once', () => {
+  const {ctx,pay}=setup();
+  const purchase=pay('2026-12-30T10:00:00','HKD 30');
+  const goods=(raw,time='11:00:00')=>{
+    const e=ctx.createEvent({source:'Mox',raw},new Date(day+'T'+time));
+    ctx.saveEvent(e);return e;
+  };
+  const credit=goods('You got HKD30.00 refund from Test Cafe\\. Any doubt call 000000.');
+  const noPair=goods('You got USD30 refund from Test Cafe.','12:00:00');
+  const other=goods('You got HKD30 refund from Another Cafe.','13:00:00');
+  const plan=ctx.creditPlan(ctx.cleanupPlan());
+  assert.equal(plan.matched.length,1);
+  assert.equal(plan.matched[0].purchase.id,purchase.id);
+  assert.equal(plan.matched[0].e.id,credit.id);
+  assert.equal(plan.matched[0].credit.merchant,'Test Cafe');
+  assert.equal(plan.unmatched.length,2);
+  assert.equal(ctx.applyCredits(plan.matched,true),1);
+  assert.equal(ctx.loadMonth(day).events.find(x=>x.id===credit.id).matchedExpense,purchase.id);
+  assert.throws(()=>ctx.applyCredits(plan.matched,true));
+  assert.equal(ctx.weekTotals(day,null).cur,0);
+  const more=ctx.creditPlan(ctx.cleanupPlan());
+  assert.equal(ctx.applyCredits(more.unmatched,false),2);
+  assert.equal(ctx.reviewQueue(day).length,0);
+  assert.equal(ctx.loadMonth(day).events.length,3);
+  assert.equal(ctx.weekTotals(day,null).cur,0);
+});
+
+test('Repeated or ambiguous Mox credits do not reduce expenses', () => {
+  const {ctx,pay}=setup();
+  pay(day+'T09:00:00','HKD 35');
+  const add=(time,raw)=>{
+    const e=ctx.createEvent({source:'Mox',raw},new Date(day+'T'+time));
+    ctx.saveEvent(e);return e;
+  };
+  const raw='You got HKD5 refund from Test Cafe.';
+  add('10:00:00',raw);
+  assert.equal(ctx.creditPlan(ctx.cleanupPlan()).matched.length,0);
+  pay(day+'T09:30:00','HKD 5');
+  assert.equal(ctx.creditPlan(ctx.cleanupPlan()).matched.length,1);
+  add('10:00:02',raw);
+  assert.equal(ctx.creditPlan(ctx.cleanupPlan()).matched.length,0);
+  for(const text of ['Refund pending',raw+' You spent HKD 5 at Store','You got USD7 refund from Demo...','You got HKD50 refund from Test Cafe. Pending'])
+    assert.equal(ctx.moxCredit(add('11:00:01',text)),null);
+});
+
+test('Same Mox credit ID with conflicting amounts cannot be applied twice', () => {
+  const {ctx,pay}=setup();
+  for(const amount of [35,39]){
+    pay(day+'T09:00:00','HKD '+amount);
+    const raw='You got HKD'+amount+' refund from Test Cafe.';
+    ctx.saveEvent(ctx.createEvent({source:'Mox',raw,transactionId:'one-credit'},new Date(day+'T10:00:00')));
+  }
+  assert.equal(ctx.creditPlan(ctx.cleanupPlan()).matched.length,0);
+  assert.equal(ctx.creditPlan(ctx.cleanupPlan()).unmatched.length,2);
+});

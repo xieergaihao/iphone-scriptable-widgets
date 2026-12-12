@@ -1,4 +1,4 @@
-const VERSION = "1.13";
+const VERSION = "1.14";
 const FOLDER = "SpendWidget-data-v1";
 const MAX_TEXT = 8192;
 const DUPLICATE_WINDOW_MS = 120000;
@@ -473,7 +473,7 @@ function loadMonth(day, includeArchive = false) {
 
           for (const k of [
             "status", "amountMinor", "currency",
-            "merchant", "reason", "confirmed", "editedAt"
+            "merchant", "reason", "confirmed", "editedAt", "matchedExpense"
           ]) {
             if (Object.prototype.hasOwnProperty.call(edit, k))
               e[k] = edit[k];
@@ -875,10 +875,55 @@ function bankMovement(source, raw) {
     return null;
   if (/^(?:💰\s*)?you have successfully placed (?:a |an )?\d+[- ](?:day|week|month|year)s? time deposit of (?:HKD|USD|CNY)\s*[\d,.]+(?: with(?:out)? auto-renewal)?[.]?(?: check your time deposit advice for details[.]?)?$/i.test(raw))
     return "Открытие вклада";
+  if (/^(?:⌛️?|⏳)?\s*your \d+[- ](?:day|week|month|year)s? time deposit has matured\b/i.test(raw))
+    return "Окончание срока вклада";
+  if (/^(?:💸\s*)?you transferred (?:HKD|CNY|USD|HK\$)\s*[\d,.]+ to .{1,120} successfully[.!]?$/i.test(raw))
+    return "Исходящий перевод Mox";
+  if (/^💰\s*❤️?\s*.{1,100}? sent (?:HKD|CNY|USD|HK\$)\s*\d/i.test(raw) && !/\byou sent\b/i.test(raw))
+    return "Входящий перевод Mox";
   return null;
 }
 
+function isEmptyWalletJSON(raw, source) {
+  if (typeof raw !== "string" || !/^\s*\{/.test(raw) || raw.length >= MAX_TEXT) return false;
+  let data;
+  try { data = JSON.parse(raw); } catch (_) { return false; }
+  const outer = normalize(source).toLowerCase();
+  const inner = normalize(data.source).toLowerCase();
+  if (!["", "unknown", "wallet", "octopus"].includes(outer) || (inner && inner !== "octopus")) return false;
+  if (outer !== "octopus" && inner !== "octopus" && !("card" in data && "merchant" in data)) return false;
+  return "amount" in data && Object.entries(data).every(([key, v]) =>
+    (key === "source" && typeof v === "string") || v == null || (typeof v === "string" && !v.trim()));
+}
+
+function moxService(raw) {
+  const s = normalize(raw).toLowerCase().replace(/[’‘]/g, "'");
+  if (!s || s.length >= MAX_TEXT) return false;
+  // Название акции и регистрация получателя сами по себе не означают движения денег.
+  const rest = s.replace(/\bdeposit mission\b/g, "mission")
+    .replace(/\bearned (?:a |an |the )?bonus (?:interest )?rate\b/g, "bonus rate")
+    .replace(/\bpayment (recipient|beneficiary|payee)\b/g, "$1");
+  if (/(?:[$€£¥￥]|\b(?:hkd|usd|cny|rmb|jpy|eur|gbp))\s*[\d.,]|\d\s*(?:hkd|usd|cny|rmb|jpy|eur|gbp|元)/.test(rest)) return false;
+  if (/\b(?:inbound|outbound|incoming|outgoing|remittance|arrived|receiv\w*|transfer\w*|sent|send|remit\w*|credited|debit\w*|deduct\w*|spent|paid|payment|purchase\w*|charg\w*|fees?|commission\w*|refund\w*|revers\w*|withdraw\w*|deposit\w*|matur\w*|payout|balance|transaction\w*|top[ -]?up|income|repaid|repayment|rewarded|earned|disbursed|collected|settled)\b/.test(rest)) return false;
+  if (/支出|转账|轉賬|收款|到账|到賬|退款|手续费|手續費|存款|списан|перевод|возврат|зачислен|комисси|вклад/.test(rest)) return false;
+  return [
+    /\b(?:change|update|reset|haven't changed|haven't updated|have not changed|have not updated)\b.{0,60}\bpasscode\b|\bpasscode\b.{0,60}\b(?:unchanged|changed|updated|change|update|reset)\b/,
+    /\bmox invest\b.{0,60}\bmonthly (?:e-?)?statement\b.{0,60}\b(?:ready|available|issued)\b/,
+    /\bupgrade\b.{0,100}\btap here\b|\btap here\b.{0,100}\bupgrade\b/,
+    /\b(?:fake staff|phishing messages?)\b/,
+    /\bfps\b.{0,120}\b(?:maintenance|will be unavailable|temporarily unavailable|suspended|interruption)\b|\b(?:maintenance|suspension)\b.{0,120}\bfps\b/,
+    /\bmoney safe\b/,
+    /\b(?:need additional|update|updated|review|verify|submit|upload|provide|renew)\b.{0,80}\b(?:profile|documents?)\b|\b(?:profile|documents?)\b.{0,80}\b(?:update|updated|expired|expiring|required|verified|submitted)\b/,
+    /\b(?:choose|select|pick|switch|change|set|chosen|selected)\b.{0,80}\bcash ?back\b|\bcash ?back\b.{0,60}\b(?:choice|preference|selection)\b/,
+    /\b(?:apply|offer|invited|unlock|eligible|get|enjoy|try|activate)\b.{0,80}\bmox credit\b|\bmox credit\b.{0,80}\b(?:offer|apply|tap here|invitation|eligible)\b/,
+    /\b(?:added|registered|registration of)\b.{0,70}\b(?:payee|beneficiary|recipient)\b|\b(?:payee|beneficiary|recipient)\b.{0,70}\b(?:added|registered|registration)\b/,
+    /\bbonus (?:interest )?rate\b.{0,80}\bdeposit mission\b|\bdeposit mission\b.{0,80}\bbonus (?:interest )?rate\b/
+  ].some(re => re.test(s));
+}
+
 function serviceNotice(source, raw) {
+  if (isEmptyWalletJSON(raw, source)) return "Пустое событие Wallet";
+  if (source === "Mox" && moxService(raw)) return "Служебное уведомление Mox";
   const money = /\b(?:payment|refund\w*|reversal|spent|paid|debited|charged|withdraw\w*|received|transfer\w*|transaction|purchase|top[ -]?up|deposit|balance)\b|支出|消费了|扣款|支付成功|付款|交易|退款|收款|转账|轉賬|到账|充值|余额|餘額|оплат|платёж|платеж|перевод|возврат|списан/i;
   if (/^(?:(?:your )?(?:(?:new|available|current) )?balance(?: is)?|余额|餘額|余額)\s*[:：]?\s*(?:HK\$|HKD|US\$|USD|CNY|RMB|[¥￥€£$])?\s*\d[\d.,]*(?:元)?[。!]?$/i.test(raw))
     return "Уведомление об остатке";
@@ -1878,11 +1923,16 @@ async function eventDetails(e) {
     ? formatMoney(e.amountMinor, e.currency)
     : "Сумма не назначена";
 
+  const first = e.duplicateOf && auditHistory(true).records.find(x => x.id === e.duplicateOf);
+  const pair = first ? "\nПервая запись · " + first.source + " · " + first.day + " " + clockTime(first) +
+    " · разница " + Math.round(Math.abs(Date.parse(e.receivedAt) - Date.parse(first.receivedAt)) / 1000) +
+    " с" + (first.raw === e.raw ? " · текст совпадает" : " · текст отличается") : "";
+
   const n = await choose(
     statusName(e) + " · " + amount,
     (e.merchant || e.source) +
       "\n" + e.day + " " + clockTime(e) + " · " + e.source +
-      "\n\n" + (e.reason || "") +
+      "\n\n" + (e.reason || "") + pair +
       "\n\nТекст:\n" +
       e.raw.slice(0, 1500),
     [
@@ -2429,7 +2479,8 @@ function canArchive(e) {
 function isJunk(e) {
   if (e.amountMinor || e.raw.length >= MAX_TEXT) return false;
   const raw = normalize(e.raw);
-  if (raw === "[Код подтверждения скрыт]" || isEmptyNotice(raw)) return true;
+  if (raw === "[Код подтверждения скрыт]" || isEmptyNotice(raw) ||
+      isEmptyWalletJSON(raw, e.source) || (e.source === "Mox" && moxService(raw))) return true;
   if (/\b(?:refund\w*|transfer\w*|reversal|chargeback|spent|approved|paid|debited|successfully|deposit|fee)\b|退款|转账|轉賬/i.test(raw)) return false;
   if (serviceNotice(e.source, raw) || declinedPayment(raw)) return true;
   if (!["Mox", "SC", "Octopus"].includes(e.source)) return false;
@@ -2500,6 +2551,7 @@ function reviewHint(e) {
   if (e.duplicateOf) return "Возможный повтор · " + (e.merchant || e.source);
   const text = normalize(e.raw);
   if (/\byou transferred\b/i.test(text)) return "Исходящий перевод";
+  if (/\bsent\s+(?:HKD|USD|CNY|HK\$)/i.test(text)) return "Возможный перевод";
   if (/\brefund(?:ed)?\b/i.test(text)) return "Возврат";
   if (/\byou received\b/i.test(text)) return "Поступление";
   if (/\byou spent\b/i.test(text)) return "Возможная покупка";
@@ -2508,12 +2560,100 @@ function reviewHint(e) {
     .replace(/[\d*][\d*., -]*/g, "… ").split(/\s+(?:to|from|at)\s+/i)[0].slice(0,55) || reviewLabel(e);
 }
 
+// Окончательное зачисление от Mox. Обещание возврата или отмена не подходят.
+function moxCredit(e) {
+  if (e.source !== "Mox" || e.origin !== "notification" || e.amountMinor ||
+      e.duplicateOf || e.status !== "review" || e.confirmed || e.editedAt) return null;
+  const raw = normalize(e.raw);
+  if (raw.length >= MAX_TEXT || paymentFailed(raw) ||
+      /\b(?:pending|requested|processing|spent|debited|fee|partial reversal)\b|…|\.{3}/i.test(raw)) return null;
+  const m = raw.match(/^you got\s+([A-Z]{3}|HK\$)\s*([\d,.]+)\s+refund from\s+(.{1,240}?)\.?\s*(?:any doubt call [\d +()-]+\.?)?$/i);
+  if (!m) return null;
+  const merchant = m[3].replace(/[.,;\\ ]+$/, "").trim();
+  if (!merchant || /\b(?:refund|you got|payment|reversal)\b/i.test(merchant)) return null;
+  const currency = currencyCode(m[1]);
+  if (!currency) return null;
+  try { return {merchant, currency, amountMinor:parseMinor(m[2], currency)}; }
+  catch (_) { return null; }
+}
+
+// Привязываем возврат к конкретной покупке только при однозначном совпадении.
+// Уже учтённые возвраты и повторные уведомления не вычитаем второй раз.
+function creditPlan(plan) {
+  const events = plan.audit.records;
+  const list = plan.queue.filter(canArchive).map(e => ({e, credit:moxCredit(e)})).filter(x => x.credit);
+  const shop = x => normalize(x.merchant).toLowerCase().replace(/[.,;\\ ]+$/, "");
+  const same = (a,b) => shop(a) === shop(b) && a.currency === b.currency;
+  const matched = [], unmatched = [];
+  for (const {e, credit} of list) {
+    const at = Date.parse(e.receivedAt);
+    const candidates = events.filter(p => p.status === "expense" && p.source === e.source &&
+      same(p,credit) && p.amountMinor === credit.amountMinor && Date.parse(p.receivedAt) < at);
+    const single = candidates.length === 1 ? candidates[0] : null;
+    const conflict = !single || !shop(credit) || GENERIC_MERCHANTS.has(merchantKey(credit.merchant)) ||
+      list.some(x => x.e.id !== e.id && same(x.credit,credit) && x.credit.amountMinor === credit.amountMinor) ||
+      events.some(x => x.id !== e.id && (
+        (e.transactionId && x.source === e.source && x.transactionId === e.transactionId &&
+          (x.status === "refund" || x.status === "review")) ||
+        (x.status === "refund" && x.matchedExpense === single.id) ||
+        (x.status === "refund" && same(x,credit) && Date.parse(x.receivedAt) >= Date.parse(single.receivedAt)) ||
+        (x.source === e.source && x.confirmed && normalize(x.raw) === normalize(e.raw))));
+    const item = {e, credit, purchase:conflict ? null : single};
+    (conflict ? unmatched : matched).push(item);
+  }
+  return {matched, unmatched};
+}
+
+function applyCredits(items, subtract) {
+  const current = cleanupPlan();
+  if (current.errors) throw new Error("Есть ошибки чтения. Проверь журнал.");
+  const credits = creditPlan(current);
+  const live = subtract ? credits.matched : credits.unmatched;
+  if (JSON.stringify(items) !== JSON.stringify(live))
+    throw new Error("Журнал изменился. Открой сверку заново.");
+  let n = 0;
+  for (const {e, credit, purchase} of live) {
+    if (!canArchive(e)) throw new Error("Запись уже изменена. Повтори сверку.");
+    const patch = subtract ? {
+      ...credit, status:"refund", confirmed:true, matchedExpense:purchase.id,
+      reason:"Зачисление Mox · покупка " + purchase.day
+    } : {status:"ignored", confirmed:true, reason:"Возврат Mox без однозначной покупки · не вычтен"};
+    saveOverride(e, patch);
+    n++;
+  }
+  return n;
+}
+
+async function reconcileCredits(plan) {
+  const {matched, unmatched} = creditPlan(plan);
+  const take = matched.length > 0;
+  const rows = take ? matched : unmatched;
+  const labels = rows.map(({e,credit,purchase}) => e.day.slice(5) + " · " +
+    credit.merchant + " · " + formatMoney(credit.amountMinor, credit.currency) +
+    (purchase ? " ← " + purchase.day.slice(5) + " · " + formatMoney(purchase.amountMinor, purchase.currency) : ""));
+  for (let page = 0; page < rows.length; page += 3) {
+    const last = page + 3 >= rows.length;
+    const action = take ? "Вычесть зачисленные возвраты" : "Оставить в журнале без вычета";
+    const title = take ? "Найдены покупки" : "Нет однозначной пары";
+    const n = await choose(title + " · " + (page+1) + "–" + Math.min(page+3, rows.length) + " из " + rows.length,
+      labels.slice(page, page+3).join("\n"), [last ? action + " (" + rows.length + ")" : "Дальше", "Назад"]);
+    if (n !== 0) return;
+  }
+  const count = applyCredits(rows, take);
+  await message(take ? "Возвраты учтены" : "Вычета нет",
+    "Обработано " + count + ". Исправить можно в журнале.");
+}
+
+
 async function cleanupMenu() {
   while (true) {
     const p = cleanupPlan();
     const a = p.audit;
     const actions = [];
     if (!p.errors && (p.copies.length || p.junk.length)) actions.push("Убрать мусор и точные копии");
+    const credits = creditPlan(p);
+    if (!p.errors && (credits.matched.length || credits.unmatched.length))
+      actions.push("Сверить возвраты");
     if (p.queue.length) actions.push("Разобрать за все месяцы");
     if (a.pairs.length || a.anomalies.length) actions.push("Сверить учтённые операции");
     if (p.archived) actions.push("Вернуть из архива");
@@ -2522,6 +2662,7 @@ async function cleanupMenu() {
       "Расходов " + a.counts.expenses + " · ошибок чтения " + p.errors +
       "\nПохожих пар в итоге " + a.pairs.length + " · аномалий " + a.anomalies.length +
       "\nНа проверке " + p.queue.length + " · в архиве " + p.archived +
+      "\nВозвратов учтено " + a.records.filter(e => e.status === "refund").length +
       "\nМусор " + p.junk.length + " · точные копии " + p.copies.length, actions);
     if (i < 0 || actions[i] === "Готово") return;
     if (actions[i] === "Убрать мусор и точные копии") {
@@ -2532,6 +2673,8 @@ async function cleanupMenu() {
         const n = applyCleanup(p);
         await message("В архиве ещё " + n, "Проверено. Покупки и возвраты не изменились.");
       }
+    } else if (actions[i] === "Сверить возвраты") {
+      await reconcileCredits(p);
     } else if (actions[i] === "Вернуть из архива") {
       if (await choose("Вернуть все записи?", "Вернутся в журнал, с сохранением правок.", ["Вернуть"]) === 0)
         restoreCleanup();
