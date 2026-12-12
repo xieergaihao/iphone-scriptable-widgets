@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Тройное касание. Перевод текущего экрана на русский для чтения в Quick Look."""
-from make_clock_shortcuts import U, act, build, condition, ref, text, tokentext, variable, workflow
+from make_clock_shortcuts import U, act, build, condition, ref, text, tokentext, workflow
 
 
 NAME = "Перевод экрана"
@@ -18,9 +18,6 @@ CLEANUP = [
     (r"\A\s+|\s+\z", ""),
 ]
 
-# Пропускаем перевод уже русских реплик, времени и чисел. Короткий ответ на
-# другом языке не задаёт язык для остальных сообщений многоязычной переписки.
-NEEDS_TRANSLATION = r"(?=\p{L})[^А-Яа-яЁё]"
 HTML_START = (
     '<html><head><meta charset="utf-8"><style>'
     'body{margin:0;font-family:-apple-system,Helvetica,Arial,sans-serif}'
@@ -77,26 +74,13 @@ def screen_workflow():
         current = replace(current, label, pattern, replacement)
         label = "Updated Text"
     guard(current, label, empty)
-    lines = add("text.split", text=tokentext(current, label), WFTextSeparator="New Lines", ShowWhenRun=False)
-    loop, branch = U(), U()
-    actions.append(act("is.workflow.actions.repeat.each", {
-        "GroupingIdentifier": loop, "WFControlFlowMode": 0, "WFInput": ref(lines, "Split Text")}))
-    line = wrap(variable("Repeat Item"))
-    letters = add("text.match", text=line, WFMatchTextPattern=NEEDS_TRANSLATION,
-                  WFMatchTextCaseSensitive=True, ShowWhenRun=False)
-    actions.append(condition(branch, 0, ref(letters, "Matches"), WFCondition=100))
-    add("text.translate", WFInputText=line, WFSelectedFromLanguage="Detect Language",
-        WFSelectedLanguage="ru_RU")
-    actions.append(condition(branch, 1))
-    add("gettext", WFTextActionText=line)
-    branch_end = condition(branch, 2)
-    branch_end["WFWorkflowActionParameters"]["UUID"] = U()
-    actions.append(branch_end)
-    results = add("repeat.each", GroupingIdentifier=loop, WFControlFlowMode=2)
-    guard(results, "Repeat Results", "Перевод пуст. Проверь доступность языков в приложении «Перевод».")
-    current = add("text.combine", text=tokentext(results, "Repeat Results"),
-                  WFTextSeparator="New Lines", ShowWhenRun=False)
-    label = "Combined Text"
+    # Сохраняем контекст между репликами. В iOS вложенный If в Repeat
+    # иногда возвращает пустую коллекцию, даже если распознавание успешно.
+    translated = add("text.translate", WFInputText=tokentext(current, label),
+                     WFSelectedFromLanguage="Detect Language", WFSelectedLanguage="ru_RU")
+    guard(translated, "Translated Text", "Перевод пуст. Проверь доступность языков в приложении «Перевод».")
+    current = translated
+    label = "Translated Text"
     for char, entity in ESCAPE:
         current = replace(current, label, char, entity, regex=False)
         label = "Updated Text"

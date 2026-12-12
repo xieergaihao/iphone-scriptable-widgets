@@ -27,8 +27,8 @@ def verify(wf):
         elif isinstance(obj, list):
             for v in obj:
                 validate(v)
-    allowed = {"takescreenshot", "extracttextfromimage", "text.combine", "text.split", "text.replace",
-               "text.match", "conditional", "showresult", "exit", "repeat.each", "text.translate",
+    allowed = {"takescreenshot", "extracttextfromimage", "text.combine", "text.replace",
+               "conditional", "showresult", "exit", "text.translate",
                "gettext", "getrichtextfromhtml", "previewdocument"}
     for item in wf["WFWorkflowActions"]:
         name = item["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.")
@@ -60,7 +60,8 @@ def verify(wf):
     assert "22pt" in actions[-3][1]["WFTextActionText"]["Value"]["string"]
     tr = names.index("text.translate")
     assert actions[tr][1]["WFSelectedLanguage"] == "ru_RU"
-    assert names.index("repeat.each") < tr < len(names)-1-names[::-1].index("repeat.each")
+    target = actions[tr][1]['WFInputText']['Value']['attachmentsByRange']['{0, 1}']
+    assert target['OutputUUID'] == [p['UUID'] for n,p in actions[:tr] if n=='text.replace'][-1]
     assert names.count("exit") == names.count("showresult") == 3
     updates = [p for name,p in actions if name == "text.replace"]
     assert [(p["WFReplaceTextFind"],p["WFReplaceTextReplace"]) for p in updates[-4:-1]] == [
@@ -69,11 +70,10 @@ def verify(wf):
     print(f"{len(actions)} actions checked. Current screen, Russian, escaped rich text, no clipboard or file actions.")
     if sys.platform == "darwin":
         rules = [[p["WFReplaceTextFind"], p["WFReplaceTextReplace"]] for p in updates[:-4]]
-        foreign = actions[names.index("text.match")][1]["WFMatchTextPattern"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "patterns.json"
             path.write_text(json.dumps(rules))
-            subprocess.run(["swift", "-", str(path), foreign], input=ICU, text=True, check=True)
+            subprocess.run(["swift", "-", str(path)], input=ICU, text=True, check=True)
 
 
 ICU = r"""
@@ -99,11 +99,7 @@ for (s,out) in cases {
     let result = try cleanup(s)
     precondition(result == out, result)
 }
-let re = try NSRegularExpression(pattern: CommandLine.arguments[2])
-for (s, expected) in [("Спасибо! 👌",false),("21:00",false),("Hello",true),("你好",true),("こんにちは",true)] {
-    precondition((re.firstMatch(in:s,range:NSRange(s.startIndex...,in:s)) != nil) == expected)
-}
-print("ICU cleanup and language routing passed.")
+print("ICU cleanup passed.")
 """
 
 if __name__ == "__main__":
