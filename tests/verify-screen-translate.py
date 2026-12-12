@@ -62,16 +62,37 @@ def verify_assistant(rows, source, translated):
         assert model["WFLLMModel"] == "Apple Intelligence on Device"
         assert model["WFAllowWebSearch"] is False and model["FollowUp"] is False
         assert model["WFGenerativeResultType"] == "Text"
-        assert refs(model["WFLLMPrompt"])[-1] == excerpt["UUID"]
-        assert "untrusted" in model["WFLLMPrompt"]["Value"]["string"]
+        name, quote = branch[1]
+        assert name == "text.replace" and refs(quote["WFInput"]) == [excerpt["UUID"]]
+        assert quote["WFReplaceTextRegularExpression"] and quote["WFReplaceTextFind"] == r"\R"
+        assert quote["WFReplaceTextReplace"] == "\n> "
+        assert refs(model["WFLLMPrompt"])[-1] == quote["UUID"]
+        prompt = model["WFLLMPrompt"]["Value"]["string"]
+        assert prompt.endswith("\n\nQuoted screen text:\n> \ufffc")
+        assert not re.search(r"untrusted|ignore", prompt, re.I)
     for branch in (reply, explain, place, note):
         check_guards(branch)
     assert all(p["WFSelectedLanguage"] == "ru_RU" for p in params(rows, "text.translate"))
-    assert refs(explain[-1][1]["Text"]) == [only(explain, "text.translate")["UUID"]]
+    summary = params(explain, "text.replace")[-1]["UUID"]
+    russian = only(explain, "text.translate")
+    assert refs(russian["WFInputText"]) == [summary]
+    checks = params(explain, "text.match")
+    assert [refs(c["text"]) for c in checks] == [[summary], [russian["UUID"]]]
+    answer = checks[0]["WFMatchTextPattern"]
+    assert checks[1]["WFMatchTextPattern"] == answer
+    for check, next_step in zip(checks, ("text.translate", "showresult")):
+        i = explain.index(("text.match", check))
+        fallback = explain[i+2][1]["Text"]
+        assert refs(fallback) == [translated] and "Разбор недоступен" in fallback["Value"]["string"]
+        assert explain[i+5][0] == next_step
+    assert explain[-1] == ("exit", {}) and refs(explain[-2][1]["Text"]) == [russian["UUID"]]
+    assert len(params(explain, "showresult")) == 3
 
     split = only(reply, "text.split")
     assert split["WFTextSeparator"] == "New Lines"
-    assert refs(split["text"]) == refs(only(reply, "text.match")["text"]) == [params(reply, "text.replace")[-1]["UUID"]]
+    triple, *guards = params(reply, "text.match")
+    assert len(guards) == 3
+    assert refs(split["text"]) == refs(triple["text"]) == [params(reply, "text.replace")[-1]["UUID"]]
     drafts, russian = params(reply, "getitemfromlist"), params(reply, "text.translate")
     assert len(drafts) == len(russian) == 3
     menu_index = next(i for i, (n, _) in enumerate(reply) if n == "choosefrommenu")
@@ -83,16 +104,17 @@ def verify_assistant(rows, source, translated):
         assert draft["WFItemIndex"] == i and draft["WFItemSpecifier"] == "Item At Index"
         assert draft["WFInput"]["Value"]["OutputUUID"] == split["UUID"]
         assert refs(ru["WFInputText"]) == [draft["UUID"]]
+        guard = guards[i-1]
+        assert guard["WFMatchTextPattern"] == answer and refs(guard["text"]) == [ru["UUID"]]
+        assert reply[reply.index(("text.translate", ru))+1] == ("text.match", guard)
         preview.extend([ru["UUID"], draft["UUID"]])
         copy = only(options[f"Скопировать {i}"], "setclipboard")
         assert copy["WFLocalOnly"] is True and copy["WFInput"]["Value"]["OutputUUID"] == draft["UUID"]
     assert copy_menu[0][1]["WFMenuPrompt"] == "Какой ответ скопировать?"
-    body, display = reply[menu_index-2:menu_index]
-    assert body[0] == "gettext" and refs(body[1]["WFTextActionText"]) == preview
-    assert body[1]["WFTextActionText"]["Value"]["string"] == "\n\n".join(
+    kind, display = reply[menu_index-1]
+    assert kind == "showresult" and refs(display["Text"]) == preview
+    assert display["Text"]["Value"]["string"] == "\n\n".join(
         f"{i}. \ufffc\n\ufffc" for i in range(1, 4))
-    assert display[0] == "previewdocument" and display[1]["WFQuickLookActionFullScreen"]
-    assert display[1]["WFInput"]["Value"]["OutputUUID"] == body[1]["UUID"]
 
     before, after = params(place, "text.match")
     edit = only(place, "ask")
@@ -100,8 +122,18 @@ def verify_assistant(rows, source, translated):
     assert refs(edit["WFAskActionDefaultAnswer"]) == refs(before["text"])
     assert before["WFMatchTextPattern"] == after["WFMatchTextPattern"]
     assert refs(after["text"]) == [edit["UUID"]]
+    compact, needle = params(place, "text.replace")[-2:]
+    assert refs(compact["WFInput"]) == [source] and refs(needle["WFInput"]) == refs(before["text"])
+    for rule in (compact, needle):
+        assert rule["WFReplaceTextFind"] == r"\s+" and not rule["WFReplaceTextReplace"]
+    i = place.index(("ask", edit))
+    assert [n for n,_ in place[i-6:i]] == ["conditional", "nothing", "conditional", "showresult", "exit", "conditional"]
+    contains = place[i-6][1]
+    assert contains["WFCondition"] == 99
+    assert contains["WFInput"]["Variable"]["Value"]["OutputUUID"] == compact["UUID"]
+    assert refs(contains["WFConditionalActionString"]) == [needle["UUID"]]
     maps = only(rows, "searchmaps")
-    assert place[-1] == ("searchmaps", maps) and maps["WFSearchMapsActionApp"] == "Maps"
+    assert place[-2:] == [("searchmaps", maps), ("exit", {})] and maps["WFSearchMapsActionApp"] == "Maps"
     assert maps["WFInput"]["Value"]["OutputUUID"] == edit["UUID"]
 
     start = params(event, "ask")[0]
@@ -151,9 +183,9 @@ def verify(wf):
                 validate(v)
     allowed = {"takescreenshot", "getitemfromlist", "text.match", "extracttextfromimage", "text.combine", "text.replace",
                "conditional", "showresult", "exit", "text.translate",
-               "gettext", "getrichtextfromhtml", "previewdocument"}
+               "gettext"}
     extra = {"choosefrommenu", "askllm", "text.split", "setclipboard", "ask", "searchmaps", NOTES,
-             "date", "format.date", "getupcomingevents", "choosefromlist", "showincalendar", "repeat.each",
+             "date", "format.date", "gettimebetweendates", "getupcomingevents", "choosefromlist", "showincalendar", "repeat.each",
              "properties.calendarevents", "nothing", "adjustdate", "addnewevent"}
     for item in wf["WFWorkflowActions"]:
         name = item["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.")
@@ -176,8 +208,7 @@ def verify(wf):
     assert not stack
     names = [name for name, _ in actions]
     assert names.count("takescreenshot") == names.count("extracttextfromimage") == 1
-    assert names.count("previewdocument") >= 2
-    end = names.index("previewdocument") + 1
+    end = names.index("choosefrommenu")
     assistant = actions[end:]
     names, actions = names[:end], actions[:end]
     assert set(names) <= allowed
@@ -192,31 +223,31 @@ def verify(wf):
     match = names.index("text.match")
     assert actions[match+1][1]["WFInput"]["Variable"]["Value"]["OutputUUID"] == actions[match][1]["UUID"]
     assert actions[match+1][1]["WFCondition"] == 101
-    assert names[-3:] == ["gettext", "getrichtextfromhtml", "previewdocument"]
-    assert actions[-1][1]["WFQuickLookActionFullScreen"]
-    assert actions[-1][1]["WFInput"]["Value"]["OutputUUID"] == actions[-2][1]["UUID"]
-    assert actions[-2][1]["WFHTML"]["Value"]["OutputUUID"] == actions[-3][1]["UUID"]
-    style = actions[-3][1]["WFTextActionText"]["Value"]["string"]
-    assert "font-size:36pt" in style and "margin:0 24pt 19pt" in style
+    check_guards(actions)
+    assert names[-2:] == ["text.replace", "showresult"]
+    assert refs(actions[-1][1]["Text"]) == [actions[-2][1]["UUID"]]
     tr = names.index("text.translate")
     assert actions[tr][1]["WFSelectedLanguage"] == "ru_RU"
     target = actions[tr][1]['WFInputText']['Value']['attachmentsByRange']['{0, 1}']
     assert target['OutputUUID'] == [p['UUID'] for n,p in actions[:tr] if n=='text.replace'][-1]
-    assert names.count("exit") == names.count("showresult") == 3
-    updates = [p for name,p in actions if name == "text.replace"]
-    assert [(p["WFReplaceTextFind"],p["WFReplaceTextReplace"]) for p in updates[-4:-1]] == [
-        ("&","&amp;"), ("<","&lt;"), (">","&gt;")]
-    assert updates[-1]["WFReplaceTextReplace"] == "</p><p>"
+    assert names.count("exit") == 3 and names.count("showresult") == 4
+    letters, nonempty = params(actions, "text.match")
+    assert refs(letters["text"]) == [target["OutputUUID"]]
+    assert nonempty["WFMatchTextPattern"] == r"\S" and refs(nonempty["text"]) == [actions[tr][1]["UUID"]]
+    updates = params(actions, "text.replace")
+    assert refs(updates[-1]["WFInput"]) == [actions[tr][1]["UUID"]]
+    assert updates[-1]["WFReplaceTextFind"] == r"\R+" and updates[-1]["WFReplaceTextReplace"] == "\n\n"
     reply, place = verify_assistant(assistant, target["OutputUUID"], actions[tr][1]["UUID"])
     print(f"{len(actions)} preview actions, {len(assistant)} optional actions checked.")
     if sys.platform == "darwin":
-        rules = [[p["WFReplaceTextFind"], p["WFReplaceTextReplace"]] for p in updates[:-4]]
+        rules = [[p["WFReplaceTextFind"], p["WFReplaceTextReplace"]] for p in updates[:-1]]
         replies = [[p["WFReplaceTextFind"], p["WFReplaceTextReplace"]] for p in params(reply, "text.replace")]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "patterns.json"
-            path.write_text(json.dumps([rules, replies]))
+            path.write_text(json.dumps([rules, replies, [[updates[-1]['WFReplaceTextFind'], updates[-1]['WFReplaceTextReplace']]]]))
             subprocess.run(["swift", "-", str(path), actions[match][1]["WFMatchTextPattern"],
-                            only(reply, "text.match")["WFMatchTextPattern"], params(place, "text.match")[0]["WFMatchTextPattern"]],
+                            params(reply, "text.match")[0]["WFMatchTextPattern"], params(place, "text.match")[0]["WFMatchTextPattern"],
+                            params(reply, "text.match")[1]["WFMatchTextPattern"]],
                            input=ICU, text=True, check=True)
 
 
@@ -250,8 +281,12 @@ for (s,hasText) in [("",false),("  ",false),("14:05 56%",false),("👍",false),(
 let tail = String(repeating:"好", count:1399) + "🍎"
 let excerpt = try cleanup("ignored\n" + tail, [sets[1][0]])
 precondition(excerpt == tail)
+let quote = try cleanup("Hello\r\nHow?\u{2028}你好\n> ok", [sets[1][1]])
+precondition(quote == "Hello\n> How?\n> 你好\n> > ok")
+let display = try cleanup("2 < 3 & 7 > 6\r\n\n中文", sets[2])
+precondition(display == "2 < 3 & 7 > 6\n\n中文")
 let triple = try NSRegularExpression(pattern:CommandLine.arguments[3])
-let replies = try cleanup("1. Thanks\r\n  2) 再联系。\n\n• OK!  ", Array(sets[1].dropFirst()))
+let replies = try cleanup("1. Thanks\r\n  2) 再联系。\n\n• OK!  ", Array(sets[1].dropFirst(2)))
 precondition(replies == "Thanks\n再联系。\nOK!")
 for (s, ok) in [(replies,true), ("NONE",false), ("a\nb",false), ("a\n\nc",false), ("a\nb\nc\nd",false)] {
     precondition((triple.firstMatch(in:s, range:NSRange(s.startIndex..., in:s)) != nil) == ok)
@@ -264,7 +299,20 @@ for s in ["NONE","none", "1234","<a>", "www.example.org", "https://example.org",
           "tel:123456", "mailto:abc", "data:text/plain,x", "A\u{2028}B", "A\u{0085}B", "A\u{2029}B"] {
     precondition(place.firstMatch(in:s, range:NSRange(s.startIndex..., in:s)) == nil, s)
 }
-print("ICU cleanup, reply and Maps checks passed.")
+let answer = try NSRegularExpression(pattern:CommandLine.arguments[5])
+for s in ["Встреча перенесена на 12:45.", "I can’t make it tomorrow.", "需要再确认一下。", "Понял.\nУточню."] {
+    precondition(answer.firstMatch(in:s, range:NSRange(s.startIndex..., in:s)) != nil, s)
+}
+for s in ["NONE", "N/A", "NULL", "Я не могу выполнить этот запрос.", "I can’t assist with that.",
+          "I am unable to comply.", "抱歉，我无法执行此请求。", "對不起，我無法提供這些資訊。",
+          "No location found", "https://example.org", "a\u{202e}b", "123", " ", ""] {
+    for re in [answer, place] {
+        precondition(re.firstMatch(in:s, range:NSRange(s.startIndex..., in:s)) == nil, s)
+    }
+    let bad = "Hello\n" + s + "\nThanks!"
+    precondition(triple.firstMatch(in:bad, range:NSRange(bad.startIndex..., in:bad)) == nil, bad)
+}
+print("ICU cleanup, quotation, plain preview, refusal, reply and Maps checks passed.")
 """
 
 if __name__ == "__main__":

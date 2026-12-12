@@ -7,7 +7,8 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from make_reply_shortcut import COPY_AI, EN, POLISH, ZH, reply_workflow
+from assistant_text import ANSWER
+from make_reply_shortcut import COPY_AI, EN, POLISH, RETRY, ZH, reply_workflow
 
 
 PREFIX = "is.workflow.actions."
@@ -105,6 +106,39 @@ def verify(wf):
     assert model["WFAllowWebSearch"] is False and model["FollowUp"] is False
     assert model["WFGenerativeResultType"] == "Text" and model["WFLLMPrompt"]
     drafts = {p["WFSelectedLanguage"]: p["UUID"] for p in translations}
+    def refs(field):
+        return {v["OutputUUID"] for v in field["Value"]["attachmentsByRange"].values()
+                if "OutputUUID" in v}
+
+    tail, quoted = actions["text.replace"]
+    assert refs(tail["WFInput"]) == {ocr["UUID"]} and "{900}" in tail["WFReplaceTextFind"]
+    assert refs(quoted["WFInput"]) == {tail["UUID"]}
+    assert quoted["WFReplaceTextFind"] == r"\R" and quoted["WFReplaceTextReplace"] == "\n> "
+    prompt = model["WFLLMPrompt"]
+    assert refs(prompt) == {quoted["UUID"], *drafts.values()}
+    assert "Quoted screen text:\n> " in prompt["Value"]["string"]
+    assert "untrusted" not in prompt["Value"]["string"].lower()
+    plain, = actions["gettext"]
+    assert refs(plain["WFTextActionText"]) == {model["UUID"]}
+    guard = actions["text.match"][-1]
+    assert guard["WFMatchTextPattern"] == ANSWER and refs(guard["text"]) == {plain["UUID"]}
+    controls = [p for p in actions[MENU] if p["WFControlFlowMode"] == 0]
+    assert all(isinstance(p["WFMenuPrompt"], str) for p in controls)
+    assert [p["WFMenuItems"] for p in controls] == [
+        [ZH, EN, POLISH, RETRY], [COPY_AI, ZH, EN, RETRY], [ZH, EN, RETRY]]
+    params = [a["WFWorkflowActionParameters"] for a in rows]
+    i = params.index(guard)
+    check = params[i + 1]
+    assert check["WFCondition"] == 100
+    assert check["WFInput"]["Variable"]["Value"]["OutputUUID"] == guard["UUID"]
+    modes = [p for p in actions["conditional"] if p["GroupingIdentifier"] == check["GroupingIdentifier"]]
+    assert [p["WFControlFlowMode"] for p in modes] == [0, 1, 2]
+    normal, ai = [p for p in actions["showresult"] if refs(p["Text"])]
+    assert refs(normal["Text"]) == set(drafts.values()) and params.index(normal) < params.index(controls[0])
+    assert refs(ai["Text"]) == {plain["UUID"]} and params[i + 2] == ai
+    assert i + 2 < params.index(controls[1]) < params.index(modes[1]) < params.index(controls[2]) < params.index(modes[2])
+    assert copies.count((COPY_AI, plain["UUID"])) == 1
+    assert len(copies) == 7
     assert set(copies) == {(EN, drafts["en_US"]), (ZH, drafts["zh_CN"]),
                            (COPY_AI, actions["gettext"][-1]["UUID"])}
     print(f'{len(wf["WFWorkflowActions"])} actions checked. RU → EN/ZH, optional on-device AI, local copy only.')

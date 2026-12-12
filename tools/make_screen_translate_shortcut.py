@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Тройное касание. Перевод текущего экрана на русский для чтения в Quick Look."""
+"""Тройное касание. Перевод текущего экрана на русский в текстовом окне iOS."""
 from make_clock_shortcuts import U, act, build, condition, ref, text, tokentext, workflow
 from screen_assistant import assistant_actions
 
@@ -19,26 +19,6 @@ CLEANUP = [
     (r"\A\s+|\s+\z", ""),
 ]
 
-HTML_START = (
-    '<html><head><meta charset="utf-8"><style>'
-    'body{margin:0;font-family:-apple-system,Helvetica,Arial,sans-serif}'
-    'p{font-size:36pt;line-height:1.24;margin:0 24pt 19pt;overflow-wrap:anywhere}'
-    '</style></head><body><p>'
-)
-HTML_END = '</p></body></html>'
-# Только текст из перевода может попасть в документ. Разметка, в том числе
-# теги картинок и ссылок из чата, должна отображаться буквально.
-ESCAPE = [("&", "&amp;"), ("<", "&lt;"), (">", "&gt;")]
-
-
-def wrap(token, before="", after=""):
-    pos = len(before.encode("utf-16-le")) // 2
-    return {"WFSerializationType": "WFTextTokenString", "Value": {
-        "string": before + "\ufffc" + after,
-        "attachmentsByRange": {"{%d, 1}" % pos: token["Value"]},
-    }}
-
-
 def screen_workflow():
     actions = []
 
@@ -53,10 +33,10 @@ def screen_workflow():
                         act("is.workflow.actions.showresult", {"Text": text(message)}),
                         act("is.workflow.actions.exit", {}), condition(group, 2)])
 
-    def replace(uid, name, pattern, replacement, regex=True):
+    def replace(uid, name, pattern, replacement):
         return add("text.replace", WFInput=tokentext(uid, name), WFReplaceTextFind=pattern,
                    WFReplaceTextReplace=replacement, WFReplaceTextCaseSensitive=True,
-                   WFReplaceTextRegularExpression=regex)
+                   WFReplaceTextRegularExpression=True)
 
     # Не обращаемся к медиатеке. Буфер меняется только в меню ответов. Для старого и нового
     # варианта Extract Text from Image задаём один и тот же снимок.
@@ -86,16 +66,12 @@ def screen_workflow():
     source = ref(current, label)
     translated = add("text.translate", WFInputText=tokentext(current, label),
                      WFSelectedFromLanguage="Detect Language", WFSelectedLanguage="ru_RU")
-    guard(translated, "Translated Text", "Перевод пуст. Проверь доступность языков в приложении «Перевод».")
-    current = translated
-    label = "Translated Text"
-    for char, entity in ESCAPE:
-        current = replace(current, label, char, entity, regex=False)
-        label = "Updated Text"
-    body = replace(current, label, r"[\r\n\u2028\u2029]+", "</p><p>")
-    page = add("gettext", WFTextActionText=wrap(ref(body, "Updated Text"), HTML_START, HTML_END))
-    rich = add("getrichtextfromhtml", WFHTML=ref(page, "Text"))
-    add("previewdocument", WFInput=ref(rich, "Rich Text from HTML"), WFQuickLookActionFullScreen=True)
+    # Проверяем содержимое, в том числе если Translate вернул пустой объект Text.
+    nonempty = add("text.match", text=tokentext(translated, "Translated Text"), WFMatchTextPattern=r"\S")
+    guard(nonempty, "Matches", "Перевод пуст. Проверь языки в приложении «Перевод».")
+    # Только текст. У Quick Look для RTF на iPhone появлялась кнопка сторонней читалки.
+    body = replace(translated, "Translated Text", r"\R+", "\n\n")
+    add("showresult", Text=tokentext(body, "Updated Text"))
     actions.extend(assistant_actions(source, ref(translated, "Translated Text")))
     return workflow(actions, 59772, 463140863)
 
