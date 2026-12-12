@@ -394,3 +394,97 @@ test('Wallet status in title, blank amount with bank message and duplicate confi
   assert.equal(alerts[1].options[0], 'Да, учесть отдельно');
   assert.equal(ctx.weekTotals(day,null).cur,10);
 });
+
+test('Local archive is reversible across months, preserves overrides and never copies payment details', () => {
+  const {ctx, fm} = setup();
+  const ids = arr => Array.from(arr, e => e.id).sort();
+  const add = (sec, raw, patch = {}, source = 'Mox') => {
+    const stamp = new Date(Date.parse(day+'T10:00:00') + sec * 1000);
+    const e = {...ctx.createEvent({source, raw}, stamp), ...patch};
+    ctx.saveEvent(e); return e;
+  };
+  const junk = [add(-345600,'New notification',{status:'review'}), add(1,'New device login',{status:'review'}),
+    add(2,'Your verification code is 865493'), add(3,'Card payment declined HKD 847.29'), add(4,'Balance: HKD 841.39')];
+  add(5,'New notification',{confirmed:true});
+  add(6,'New notification',{editedAt:new Date().toISOString()});
+  add(7,'New notification',{origin:'manual'});
+  const overridden = add(8,'New notification');
+  fm.writeString(ctx.overridePath(overridden), '{"status":"ignored"}');
+  add(9,'Transfer HKD 99 pending');
+  add(10,'Refund HKD 99');
+  add(11,'你有一笔15.48元的支出',{},'Alipay');
+  const raw = 'You spent HKD 541.93 at Test Cafe';
+  add(20,raw);
+  const retry = add(23,raw);
+  add(55,raw); // ambiguous, outside 10-second retry window
+  add(300,raw,{transactionId:'secret-ref'});
+  const copy = add(900,raw,{transactionId:'secret-ref'});
+  add(910,raw.replace('541.93','57.41'),{transactionId:'secret-ref'});
+  add(920,raw,{transactionId:'different-ref'});
+  const root = ctx.store().root, original = new Map();
+  for (const d of fm.listContents(root)) for (const f of fm.listContents(root+'/'+d))
+    original.set(root+'/'+d+'/'+f, fm.readString(root+'/'+d+'/'+f));
+  const events = () => [day,junk[0].day].flatMap(d => ctx.loadMonth(d).events);
+  const booked = () => ids(events().filter(e => ['expense','refund'].includes(e.status)));
+  const active = booked(), all = ids(events());
+  const writes = [], write = fm.writeString;
+  fm.writeString = (p,s) => { writes.push(s); write(p,s); };
+  const p = ctx.cleanupPlan();
+  assert.equal(p.errors,0); assert.equal(p.archived,0); assert.equal(writes.length,0);
+  assert.deepEqual(ids(p.junk),ids(junk)); assert.deepEqual(ids(p.copies),ids([retry,copy]));
+  ctx.applyCleanup(p);
+  assert(writes.length > 0);
+  assert.doesNotMatch(writes.join(''), /865493|841\.39|541\.93|54193|847\.29|Test Cafe|secret-ref|amountMinor|verification code|payment declined|\braw\b/i);
+  const hidden = ids([...junk,retry,copy]);
+  assert.equal(ctx.cleanupPlan().archived,hidden.length);
+  assert.deepEqual(ids(events()),all.filter(id => !hidden.includes(id)));
+  assert.deepEqual(booked(),active);
+  for (const [name,s] of original) assert.equal(fm.readString(name),s);
+  const newer = add(1200,'You spent HKD 15 at Another Cafe');
+  ctx.restoreCleanup();
+  assert.equal(ctx.cleanupPlan().archived,0);
+  assert.deepEqual(ids(events()),[...all,newer.id].sort());
+  assert.deepEqual(booked(),[...active,newer.id].sort());
+});
+
+test('A failed archive replacement leaves the previous index and journal intact', () => {
+  const {ctx, fm, pay} = setup();
+  const notice = sec => ctx.saveEvent(ctx.createEvent({source:'Mox',raw:'New notification'},new Date(day+'T11:00:0'+sec)));
+  pay(day+'T10:00:00'); notice(1);
+  ctx.applyCleanup(ctx.cleanupPlan());
+  notice(2);
+  const before = JSON.stringify(ctx.loadMonth(day)), move = fm.move;
+  fm.move = (a,b) => { if (a.endsWith('.tmp')) throw Error('disk'); move(a,b); };
+  assert.throws(() => ctx.applyCleanup(ctx.cleanupPlan()));
+  assert.equal(ctx.cleanupPlan().archived,1);
+  assert.equal(JSON.stringify(ctx.loadMonth(day)),before);
+  assert.equal(ctx.weekTotals(day,null).cur,10);
+});
+
+test('Successful Mox deposits stay in the journal without hiding transfers, refunds or fees', () => {
+  const {ctx} = setup();
+  const raw = '💰 You have successfully placed a 6-month time deposit of HKD 120.00 with auto-renewal. Check your Time Deposit Advice for details.';
+  const event = (text) => ctx.createEvent({source:'Mox',raw:text},new Date(day+'T11:10:00'));
+  const e = event(raw);
+  assert.equal(e.status,'ignored');
+  ctx.saveEvent({...e,status:'review'});
+  assert.equal(ctx.loadMonth(day).events[0].status,'ignored');
+  assert.equal(ctx.cleanupPlan().junk.length,0);
+  for (const text of [raw+' Fee HKD 5', 'Refund HKD 5', 'You transferred HKD 7 to Test',raw+' Payment declined']) {
+    const item=event(text);
+    assert.notEqual(item.reason,'Открытие вклада');
+    assert.equal(ctx.isJunk(item),false);
+  }
+});
+
+test('A stale preview cannot archive a changed queue or a broken journal', () => {
+  const {ctx, fm} = setup();
+  const e = ctx.createEvent({source:'Mox',raw:'New notification'},new Date(day+'T10:00:00'));
+  ctx.saveEvent(e);
+  const p = ctx.cleanupPlan();
+  ctx.saveOverride(e,{confirmed:true});
+  assert.throws(()=>ctx.applyCleanup(p));
+  fm.writeString(ctx.dayDirectory(day)+'/broken.event.json','{');
+  assert.throws(()=>ctx.applyCleanup(ctx.cleanupPlan()));
+  assert.equal(ctx.cleanupPlan().archived,0);
+});

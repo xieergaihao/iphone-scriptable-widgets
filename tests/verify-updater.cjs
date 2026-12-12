@@ -96,7 +96,7 @@ async function update(initial = {}, failure) {
 
   // Обновление переименованного MyDay с собственным значком.
   const custom = header.replace('blue', 'deep-green').replace('magic', 'calendar');
-  const previous = custom + sample['Calendar.js'].replace('// MyDay v23', '// MyDay v4') + '\n// old';
+  const previous = custom + sample['Calendar.js'].replace(/^\/\/ MyDay v\d+/, '// MyDay v4') + '\n// old';
   const upgraded = await update({ ...phone, 'Calendar.js': previous });
   assert.deepEqual(upgraded.writes, ['Calendar.js.bak', 'Calendar.js']);
   assert.equal(upgraded.files['Calendar.js.bak'], previous);

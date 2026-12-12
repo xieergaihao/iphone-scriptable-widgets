@@ -1,7 +1,8 @@
-// BodyWidget v2.10 — Scriptable medium widget
+// BodyWidget v2.11 — Scriptable medium widget
 // Сон, шаги и пульс покоя из Apple Health (туда их пишет Google Health / Fitbit).
 // Данные приходят из команды «Тело: обновить» через Run Script с параметром-словарём:
 //   steps — шаги за сегодня, sleepMin — сон за ночь в минутах, restingHR — пульс покоя.
+//   restingHRDay — дата измерения (ГГГГ-ММ-ДД). Без даты пульс только для показа.
 // Сам Scriptable читать Apple Health не умеет, поэтому нужна команда.
 
 const FOLDER = "BodyWidget-data-v1";
@@ -16,21 +17,51 @@ const fm = FileManager.local();
 const root = fm.joinPath(fm.documentsDirectory(), FOLDER);
 if (!fm.fileExists(root)) fm.createDirectory(root, true);
 const dataPath = fm.joinPath(root, "days.json");
+const appleHRPath = fm.joinPath(root, "apple-rhr.json");
 const settingsPath = fm.joinPath(root, "settings.json");
 
 function pad(n) { return String(n).padStart(2, "0"); }
 function localDay(d) { return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
 function addDays(d, n) { const v = new Date(d); v.setDate(v.getDate() + n); return v; }
 
-function readJSON(path, fallback) {
-  try { if (fm.fileExists(path)) return JSON.parse(fm.readString(path)); } catch (_) {}
+function readJSON(path, fallback, strict = false) {
+  try {
+    // .previous остаётся при прерывании замены, .tmp — в прошлых версиях.
+    const src = [path, path + ".previous", path + ".tmp"].find(p => fm.fileExists(p));
+    if (src) {
+      const value = JSON.parse(fm.readString(src));
+      const isRecord = x => x && typeof x === "object" && !Array.isArray(x);
+      if (!isRecord(value) || (strict && !Object.entries(value).every(([key, day]) =>
+          /^\d{4}-\d\d-\d\d$/.test(key) && isRecord(day))))
+        throw new Error("Некорректная структура данных");
+      return value;
+    }
+  } catch (_) {
+    if (strict) throw new Error("Не удалось прочитать историю. Запись остановлена.");
+  }
   return fallback;
 }
 function writeJSON(path, obj) {
-  const tmp = path + ".tmp";
-  fm.writeString(tmp, JSON.stringify(obj));
-  if (fm.fileExists(path)) fm.remove(path);
-  fm.move(tmp, path);
+  const tmp = path + "." + Date.now() + "-" + Math.random().toString(36).slice(2) + ".tmp";
+  const previous = path + ".previous";
+  const data = JSON.stringify(obj);
+  try {
+    fm.writeString(tmp, data);
+    if (fm.readString(tmp) !== data) throw new Error("Не удалось проверить запись");
+    if (fm.fileExists(path)) {
+      if (fm.fileExists(previous)) fm.remove(previous);
+      fm.move(path, previous);
+    }
+    try {
+      fm.move(tmp, path);
+    } catch (error) {
+      if (!fm.fileExists(path) && fm.fileExists(previous)) fm.move(previous, path);
+      throw error;
+    }
+    if (fm.fileExists(previous)) fm.remove(previous);
+  } finally {
+    if (fm.fileExists(tmp)) fm.remove(tmp);
+  }
 }
 function settings() { return { ...DEFAULTS, ...readJSON(settingsPath, {}) }; }
 
@@ -140,6 +171,8 @@ function maxBySource(values, sources, toNum, keep) {
   return xs.length ? Math.max(...xs) : null;
 }
 
+function validRestingHR(value) { return Number.isFinite(value) && value >= 25 && value <= 150; }
+
 function unpack(p) {
   let v = p;
   if (typeof v === "string") { try { v = JSON.parse(v); } catch (_) { v = {}; } }
@@ -148,33 +181,44 @@ function unpack(p) {
   const idx = {};
   for (const k of Object.keys(v)) idx[norm(k)] = v[k];
   const pick = (...keys) => { for (const k of keys) if (idx[norm(k)] != null) return idx[norm(k)]; return null; };
-  let steps = num(pick("steps", "Steps", "шаги"));
-  const stepVals = listOf(pick("steps")), stepSrc = listOf(pick("stepsSource"));
-  if (stepSrc.length && stepSrc.length === stepVals.length)
+  const stepRaw = pick("steps", "Steps", "шаги");
+  const stepVals = listOf(stepRaw), stepSrc = listOf(pick("stepsSource"));
+  // Если источники переданы, но не сопоставимы с измерениями,
+  // не складываем данные телефона и браслета. Предыдущее число сохраняется.
+  let steps;
+  if (!("stepssource" in idx) || (!stepSrc.length && stepVals.length <= 1)) steps = num(stepRaw);
+  else if (stepSrc.length === stepVals.length && stepSrc.every(x => x != null && String(x).trim()))
     steps = maxBySource(stepVals, stepSrc, x => num(x, false));
+  else steps = null;
   const sleepRaw = pick("sleepMin", "sleep", "Sleep", "сон");
   // Новый шорткат передаёт фазы и источники: считаем только сон (без «В кровати» и «Бодрствование»)
   const durs = listOf(sleepRaw), stages = listOf(pick("sleepStage")), sleepSrc = listOf(pick("sleepSource"));
   let bySource = null;
-  if (stages.length && stages.length === durs.length) {
-    bySource = maxBySource(durs, sleepSrc.length === durs.length ? sleepSrc : durs.map(() => "?"), durMin,
-      i => !/in bed|awake|в кровати|в постели|бодрств/i.test(stages[i]));
+  const hasStages = "sleepstage" in idx;
+  const missingSleepSource = "sleepsource" in idx &&
+    (sleepSrc.length !== durs.length || sleepSrc.some(x => x == null || !String(x).trim()));
+  if (stages.length && stages.length === durs.length && !missingSleepSource &&
+      stages.every(x => x != null && String(x).trim())) {
+    bySource = maxBySource(durs, sleepSrc, durMin,
+      i => !/in[ _-]?bed|awake|в кровати|в постели|бодрств|清醒|醒着|醒著|在床|卧床|臥床/i.test(stages[i]));
   }
   // Если в списке только бодрствование или фазы не совпали с длительностями,
   // нельзя повторно сложить все интервалы как сон.
-  let sleepMin = stages.length ? bySource : mergedSleepMin(pick("sleepStart", "start", "startDate"), pick("sleepEnd", "end", "endDate"));
+  let sleepMin = hasStages ? bySource : mergedSleepMin(pick("sleepStart", "start", "startDate"), pick("sleepEnd", "end", "endDate"));
   const rawText = sleepRaw == null ? "" : String(sleepRaw).trim();
   let how = bySource != null ? "по источникам" : sleepMin != null ? "интервалы" : !("sleepmin" in idx) ? "в команде нет sleepMin" : !rawText ? "в Health нет сна за сутки" : "";
-  if (stages.length && sleepMin == null) how = "нет распознанных фаз сна";
-  if (!stages.length && sleepMin == null) {
+  if (hasStages && sleepMin == null) how = "нет распознанных фаз сна";
+  if (!hasStages && !missingSleepSource && sleepMin == null) {
     sleepMin = clockMin(sleepRaw);
-    // Health отдаёт каждый отрезок сна дважды (два источника), сумма удвоена.
-    // Больше 11 ч за ночь — считаем дублем и делим пополам.
-    if (sleepMin != null && sleepMin > 660 && durs.length > 1) sleepMin = sleepMin / 2;
+    if (sleepMin != null && sleepSrc.length)
+      sleepMin = maxBySource(durs, sleepSrc, durMin);
+    // Совместимость со старой командой без источников и фаз.
+    else if (sleepMin != null && sleepMin > 660 && durs.length > 1) sleepMin /= 2;
     if (sleepMin != null) how = "отрезки";
   }
-  if (!stages.length && sleepMin == null) {
-    sleepMin = num(sleepRaw);
+  if (!hasStages && !missingSleepSource && sleepMin == null) {
+    sleepMin = sleepSrc.length
+      ? maxBySource(durs, sleepSrc, x => num(x, false)) : num(sleepRaw);
     const sleepH = num(pick("sleepHours"));
     if (sleepMin == null && sleepH != null) sleepMin = sleepH * 60;
     // Длительность может прийти в секундах, минутах или часах.
@@ -187,30 +231,45 @@ function unpack(p) {
     steps: steps != null && steps >= 0 && steps < 200000 ? Math.round(steps) : null,
     sleepMin: sleepMin != null && sleepMin > 0 && sleepMin <= 1440 ? Math.round(sleepMin) : null,
     how,
-    restingHR: restingHR != null && restingHR >= 25 && restingHR <= 150 ? Math.round(restingHR) : null
+    restingHR: validRestingHR(restingHR) ? Math.round(restingHR) : null,
+    restingHRDay: String(pick("restingHRDay") ?? "").trim()
   };
 }
 
 function ingest(param, dryRun = false) {
   const v = unpack(param);
-  if (v.steps == null && v.sleepMin == null && v.restingHR == null)
-    return "Пусто: не записано";
-  const days = dryRun ? {} : readJSON(dataPath, {});
   const key = localDay(new Date());
-  const old = days[key] || {};
-  days[key] = {
-    steps: v.steps != null ? Math.max(v.steps, old.steps || 0) : old.steps,
-    sleepMin: v.sleepMin != null ? v.sleepMin : old.sleepMin,
-    restingHR: v.restingHR != null ? v.restingHR : old.restingHR,
+  const dated = v.restingHR != null && v.restingHRDay === key;
+  const undated = v.restingHR != null && !v.restingHRDay;
+  const hasDay = v.steps != null || v.sleepMin != null || dated;
+  if (!hasDay && !undated) return "Пусто: не записано";
+  const days = dryRun ? {} : readJSON(dataPath, {}, true);
+  const d = days[key] || {};
+  if (hasDay) {
+    if (v.steps != null) d.steps = Math.max(v.steps, d.steps || 0);
+    if (v.sleepMin != null) d.sleepMin = v.sleepMin;
+    if (dated) {
+      d.restingHR = v.restingHR;
+      d.restingHRDay = key;
+    }
     // Почему сна нет — показываем в плитке, чтобы не гадать
-    sleepNote: v.sleepMin != null ? null : (old.sleepMin != null ? null : v.how),
-    updatedAt: new Date().toISOString()
-  };
-  const cutoff = localDay(addDays(new Date(), -KEEP_DAYS));
-  for (const k of Object.keys(days)) if (k < cutoff) delete days[k];
-  if (!dryRun) writeJSON(dataPath, days);
-  const d = days[key];
-  return (dryRun ? "Без записи: сон " : "Записано: сон ") + fmtSleep(d.sleepMin) + ", шаги " + (d.steps ?? "—") + ", пульс " + (d.restingHR ?? "—") +
+    d.sleepNote = d.sleepMin != null ? null : v.how;
+    d.updatedAt = new Date().toISOString();
+    days[key] = d;
+    const cutoff = localDay(addDays(new Date(), -KEEP_DAYS));
+    for (const k of Object.keys(days)) if (k < cutoff) delete days[k];
+    if (!dryRun) writeJSON(dataPath, days);
+  }
+  // Health и Health Morning передают последнее число без даты измерения.
+  // Не приписываем ему дату запуска команды, даже если больше ничего не пришло.
+  if (!dryRun && (undated || dated)) {
+    const last = readJSON(appleHRPath, {}).restingHR;
+    if (undated && last !== v.restingHR) writeJSON(appleHRPath, { restingHR: v.restingHR });
+    if (dated && last != null) writeJSON(appleHRPath, {});
+  }
+  const hrText = undated ? v.restingHR + " (без даты)" : dated ? v.restingHR : "—";
+  if (!hasDay) return "Пульс " + hrText;
+  return (dryRun ? "Без записи: сон " : "Записано: сон ") + fmtSleep(d.sleepMin) + ", шаги " + (d.steps ?? "—") + ", пульс " + hrText +
     "\n[сон: " + v.how + "]";
 }
 
@@ -305,7 +364,8 @@ function mergeGoogle(days) {
   for (const [k, v] of Object.entries(g.days)) {
     if (!v || typeof v !== "object" || !/^\d{4}-\d{2}-\d{2}$/.test(k)) continue;
     const d = days[k] = { ...(days[k] || {}) };
-    for (const f of ["sleepMin", "restingHR", "hrv", "deepMin", "remMin", "resp", "tempDev"])
+    if (validRestingHR(v.restingHR)) d.restingHR = v.restingHR;
+    for (const f of ["sleepMin", "hrv", "deepMin", "remMin", "resp", "tempDev"])
       if (Number.isFinite(v[f])) d[f] = v[f];
     if (typeof v.bedtime === "string") d.bedtime = v.bedtime;
     if (Number.isFinite(v.steps)) d.steps = Math.max(v.steps, d.steps || 0);
@@ -313,9 +373,31 @@ function mergeGoogle(days) {
   return g.generatedAt || null;
 }
 
+// Старые версии писали последнее значение Apple в день синхронизации.
+// Отделяем его от дневных измерений только в памяти, до добавления данных Google.
+function separateAppleHR(days) {
+  const today = localDay(new Date());
+  let latest = "", legacy = null;
+  for (const [k, d] of Object.entries(days)) {
+    if (!d || typeof d !== "object" || !/^\d{4}-\d\d-\d\d$/.test(k)) continue;
+    const valid = validRestingHR(d.restingHR);
+    if (valid && k <= today && k > latest) {
+      latest = k;
+      legacy = d.restingHRDay ? null : d.restingHR;
+    }
+    if (!valid || d.restingHRDay !== k) {
+      delete d.restingHR;
+      if (d.steps == null && d.sleepMin == null) delete d.updatedAt;
+    }
+  }
+  const last = readJSON(appleHRPath, {}).restingHR;
+  return validRestingHR(last) ? last : legacy;
+}
+
 function render() {
   const s = settings();
   const days = readJSON(dataPath, {});
+  const undatedHR = separateAppleHR(days);
   const googleAt = mergeGoogle(days);
   const history = lastDays(days, 8);
   const week = history.slice(1);
@@ -377,13 +459,15 @@ function render() {
   row.addSpacer();
   // Пульс покоя: ниже среднего — хорошо
   const hrAvg = avg(prev.map(d => d.restingHR));
-  let hrSub = "уд/мин", hrColor = C.soft;
+  const shownHR = today.restingHR ?? undatedHR;
+  let hrSub = today.restingHR != null ? "уд/мин" : shownHR != null ? "без даты" : "нет данных";
+  let hrColor = C.soft;
   if (today.restingHR != null && hrAvg != null) {
     const dlt = Math.round(today.restingHR - hrAvg);
     hrSub = (dlt > 0 ? "↑ " + dlt : dlt < 0 ? "↓ " + Math.abs(dlt) : "= ") + " к 7д";
     hrColor = dlt >= 3 ? C.warn : C.mint;
   }
-  tile(row, "Пульс", today.restingHR != null ? today.restingHR + " уд" : "—", hrSub, hrColor);
+  tile(row, "Пульс", shownHR != null ? shownHR + " уд" : "—", hrSub, hrColor);
   row.addSpacer();
   // Шаги
   const pct = today.steps != null ? Math.min(100, Math.round(today.steps / s.stepsGoal * 100)) : 0;
@@ -438,7 +522,7 @@ function render() {
 async function menu() {
   while (true) {
     const a = new Alert();
-    a.title = "BodyWidget v2.10";
+    a.title = "BodyWidget v2.11";
     let g = "нет файла";
     try {
       await ensureGoogle();
@@ -474,7 +558,10 @@ async function menu() {
     }
     if (n === 3) {
       const c = new Alert(); c.title = "Удалить историю?"; c.addDestructiveAction("Удалить"); c.addCancelAction("Отмена");
-      if (await c.presentAlert() === 0) writeJSON(dataPath, {});
+      if (await c.presentAlert() === 0) {
+        writeJSON(dataPath, {});
+        writeJSON(appleHRPath, {});
+      }
     }
   }
 }
@@ -489,7 +576,7 @@ async function ensureGoogle() {
       r.timeoutInterval = 10;
       const j = await r.loadJSON();
       const ts = snapshotTime(j);
-      if (ts && ts >= snapshotTime(readJSON(googlePath, null))) fm.writeString(googlePath, JSON.stringify(j));
+      if (ts && ts >= snapshotTime(readJSON(googlePath, null))) writeJSON(googlePath, j);
     }
   } catch (_) {}
   try {

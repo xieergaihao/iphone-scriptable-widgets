@@ -1,7 +1,7 @@
 // SpendWidget CN — версия для расходов в Китае: юани, только Alipay.
 // Итоги в CNY, уведомления Alipay считаются расходом, WeChat Pay игнорируется.
 // Возвраты («退款提醒») попадают на проверку, расходом не считаются.
-const VERSION = "1.12.1";
+const VERSION = "1.13";
 const FOLDER = "SpendWidget-data-v1";
 const MAX_TEXT = 8192;
 const DUPLICATE_WINDOW_MS = 120000;
@@ -435,7 +435,7 @@ function resolveDuplicates(events) {
   return sorted;
 }
 
-function loadMonth(day) {
+function loadMonth(day, includeArchive = false) {
   const s = store();
   const month = day.slice(0, 7);
 
@@ -493,8 +493,8 @@ function loadMonth(day) {
         if (e.origin === "notification" && e.status === "review" &&
             !e.confirmed && !e.amountMinor && e.raw.length < MAX_TEXT) {
           const raw = normalize(e.raw);
-          const noise = securityCode ? "Код подтверждения" :
-            isEmptyNotice(raw) ? "Нет текста покупки" : serviceNotice(e.source, raw);
+          const noise = bankMovement(e.source, raw) || (securityCode ? "Код подтверждения" :
+            isEmptyNotice(raw) ? "Нет текста покупки" : serviceNotice(e.source, raw));
           if (noise || declinedPayment(e.raw)) {
             e.status = "ignored";
             e.reason = noise || "Платёж отклонён";
@@ -507,9 +507,11 @@ function loadMonth(day) {
     }
   }
 
+  const archived = includeArchive ? null : archiveKeys();
   return {
     events: resolveDuplicates(events)
-      .filter(e => e.day.slice(0, 7) === month),
+      .filter(e => e.day.slice(0, 7) === month)
+      .filter(e => !archived || !archived.has(eventKey(e)) || !canArchive(e)),
     errors
   };
 }
@@ -863,11 +865,20 @@ function paymentFailed(raw) {
 // Только однозначный отказ. Возврат, отмена, спорный статус или смешанное
 // сообщение остаются на проверке: по ним уже могло быть списание.
 function declinedPayment(raw) {
-  if (/\b(refund(?:ed)?|reversal|reversed|chargeback|cashback|spent|paid|approved|successful|completed)\b|退款|退回|撤销|撤銷|成功|支出|消费了/i.test(raw))
+  if (/\b(refund(?:ed)?|reversal|reversed|chargeback|cashback|spent|paid|approved|successful(?:ly)?|completed|deposit|fee)\b|退款|退回|撤销|撤銷|成功|支出|消费了/i.test(raw))
     return false;
   return /(?:支付|交易|扣款|付款)(?:失败|失敗)/.test(raw) ||
     (/\b(?:payment|transaction|purchase|card|charge|authorization|authorisation)\b/i.test(raw) &&
      /\b(?:declined|failed|unsuccessful|rejected)\b/i.test(raw));
+}
+
+// Вклад перемещает деньги между счетами. Другие переводы и возвраты остаются на проверке.
+function bankMovement(source, raw) {
+  if (source !== "Mox" || /\b(?:spent|refund\w*|payment|fee|charged|purchase|reversal|paid|failed)\b/i.test(raw))
+    return null;
+  if (/^(?:💰\s*)?you have successfully placed (?:a |an )?\d+[- ](?:day|week|month|year)s? time deposit of (?:HKD|USD|CNY)\s*[\d,.]+(?: with(?:out)? auto-renewal)?[.]?(?: check your time deposit advice for details[.]?)?$/i.test(raw))
+    return "Открытие вклада";
+  return null;
 }
 
 function serviceNotice(source, raw) {
@@ -920,6 +931,8 @@ function parseNotification(input) {
   }
 
   if (!input.structured) {
+    const movement = bankMovement(input.source, raw);
+    if (movement) return { status:"ignored", reason:movement };
     const notice = serviceNotice(input.source, raw);
     if (notice) return { status: "ignored", reason: notice, emptyNotice: true };
   }
@@ -2305,12 +2318,12 @@ function reviewBreakdown(list) {
   return [...groups].sort((a, b) => b[1] - a[1]);
 }
 
-function auditHistory() {
+function auditHistory(includeArchive = false) {
   const s = store();
   const months = [...new Set(s.fm.listContents(s.root).filter(validDay).map(d => d.slice(0, 7)))].sort();
   const events = [], errors = new Set();
   for (const m of months) {
-    const data = loadMonth(m + "-01");
+    const data = loadMonth(m + "-01", includeArchive);
     events.push(...data.events);
     for (const path of data.errors) errors.add(path);
   }
@@ -2347,7 +2360,7 @@ function auditHistory() {
          (/Транзакция Wallet/.test(e.reason) && /(?:^|·)\s*[-−(]|\d,\d{1,2}(?!\d)/.test(e.raw))))
       anomalies.push(e);
   }
-  return { months, counts, pairs, flagged, anomalies, breakdown: reviewBreakdown(queue), errors: errors.size };
+  return { records: events, months, counts, pairs, flagged, anomalies, breakdown: reviewBreakdown(queue), errors: errors.size };
 }
 
 async function showAudit() {
@@ -2383,6 +2396,175 @@ async function showAudit() {
   await table.present();
 }
 
+// Локальный архив. Исходные файлы остаются резервной копией.
+// Сначала находим дубли, затем скрываем только неучтённые уведомления.
+function archivePath() {
+  const {fm, root} = store();
+  return fm.joinPath(root, "archive-v1.json");
+}
+
+function archiveKeys(strict = false) {
+  const {fm} = store();
+  const p = archivePath();
+  try {
+    const file = fm.fileExists(p) ? p : p + ".previous";
+    if (!fm.fileExists(file)) return new Set();
+    const a = JSON.parse(fm.readString(file));
+    if (a.schema !== 1 || !Array.isArray(a.ids) ||
+        !a.ids.every(x => typeof x === "string" && /^\d{4}-\d\d-\d\d\/[a-zA-Z0-9-]+$/.test(x)))
+      throw new Error("Некорректный архив");
+    return new Set(a.ids);
+  } catch (_) {
+    if (strict) throw new Error("Архив не читается. Данные оставлены на месте.");
+    return new Set();
+  }
+}
+function eventKey(e) { return e.day + "/" + e.id; }
+
+function canArchive(e) {
+  if (e.origin !== "notification" || e.confirmed || e.editedAt ||
+      !["review","ignored"].includes(e.status)) return false;
+  const op = overridePath(e);
+  const {fm} = store();
+  return !fm.fileExists(op) && !fm.fileExists(op + ".previous");
+}
+
+function isJunk(e) {
+  if (e.amountMinor || e.raw.length >= MAX_TEXT) return false;
+  const raw = normalize(e.raw);
+  if (raw === "[Код подтверждения скрыт]" || isEmptyNotice(raw)) return true;
+  if (/\b(?:refund\w*|transfer\w*|reversal|chargeback|spent|approved|paid|debited|successfully|deposit|fee)\b|退款|转账|轉賬/i.test(raw)) return false;
+  if (serviceNotice(e.source, raw) || declinedPayment(raw)) return true;
+  if (!["Mox", "SC", "Octopus"].includes(e.source)) return false;
+  const r = parseNotification({source:e.source, raw});
+  return r.status === "ignored" && r.reason === "Служебное уведомление банка";
+}
+
+function exactCopy(e, first) {
+  if (!first || first.status !== "expense" || first.origin !== "notification" ||
+      first.source !== e.source || e.status !== "ignored" ||
+      first.currency !== e.currency || first.amountMinor !== e.amountMinor ||
+      !merchantKey(e.merchant) || merchantKey(e.merchant) !== merchantKey(first.merchant)) return false;
+  if (e.transactionId && first.transactionId)
+    return e.transactionId === first.transactionId && e.duplicateReason === "transactionId";
+  return e.duplicateReason === "retry" && !!normalize(e.raw) && e.raw === first.raw &&
+    Math.abs(Date.parse(e.receivedAt) - Date.parse(first.receivedAt)) <= RETRY_WINDOW_MS;
+}
+
+function cleanupPlan(includeArchive = true) {
+  const ids = archiveKeys(true);
+  const audit = auditHistory(includeArchive);
+  const byId = new Map(audit.records.map(e => [e.id, e]));
+  const junk = [], copies = [], queue = [], booked = [];
+  for (const e of audit.records) {
+    if (e.status === "expense" || e.status === "refund")
+      booked.push([eventKey(e), e.status, e.amountMinor, e.currency]);
+    if (canArchive(e)) {
+      if (ids.has(eventKey(e))) continue;
+      if (exactCopy(e, byId.get(e.duplicateOf))) copies.push(e);
+      else if (isJunk(e)) junk.push(e);
+    }
+    if (e.status === "review") queue.push(e);
+  }
+  return {junk, copies, queue:queue.reverse(), booked, errors:audit.errors, archived:ids.size, audit};
+}
+
+function writeArchive(ids) {
+  const sorted = [...ids].sort();
+  atomicWrite(archivePath(), {schema:1, ids:sorted});
+  if (JSON.stringify([...archiveKeys(true)].sort()) !== JSON.stringify(sorted))
+    throw new Error("Не удалось проверить архив");
+}
+
+function applyCleanup(preview) {
+  const current = cleanupPlan();
+  const selection = plan => [...plan.junk, ...plan.copies].map(eventKey).sort();
+  if (preview.errors || current.errors || JSON.stringify(selection(preview)) !== JSON.stringify(selection(current)))
+    throw new Error("Журнал изменился или прочитан не полностью. Открой проверку заново.");
+  const previous = archiveKeys(true);
+  const ids = new Set([...previous, ...selection(current)]);
+  if (ids.size === previous.size) return 0;
+  try {
+    writeArchive(ids);
+    const after = cleanupPlan(false);
+    if (after.errors || JSON.stringify(after.booked) !== JSON.stringify(current.booked))
+      throw new Error("Состав операций изменился. Очистка отменена.");
+  } catch (error) {
+    writeArchive(previous);
+    throw error;
+  }
+  return ids.size - previous.size;
+}
+
+function restoreCleanup() { writeArchive(new Set()); }
+
+// В списке скрываем номера, адресатов переводов и суммы из неразобранных сообщений.
+function reviewHint(e) {
+  if (e.duplicateOf) return "Возможный повтор · " + (e.merchant || e.source);
+  const text = normalize(e.raw);
+  if (/\byou transferred\b/i.test(text)) return "Исходящий перевод";
+  if (/\brefund(?:ed)?\b/i.test(text)) return "Возврат";
+  if (/\byou received\b/i.test(text)) return "Поступление";
+  if (/\byou spent\b/i.test(text)) return "Возможная покупка";
+  if (text.length >= MAX_TEXT || text.startsWith("[")) return reviewLabel(e);
+  return text.replace(/\b\S+@\S+|https?:\/\/\S+/gi, "…")
+    .replace(/[\d*][\d*., -]*/g, "… ").split(/\s+(?:to|from|at)\s+/i)[0].slice(0,55) || reviewLabel(e);
+}
+
+async function cleanupMenu() {
+  while (true) {
+    const p = cleanupPlan();
+    const a = p.audit;
+    const actions = [];
+    if (!p.errors && (p.copies.length || p.junk.length)) actions.push("Убрать мусор и точные копии");
+    if (p.queue.length) actions.push("Разобрать за все месяцы");
+    if (a.pairs.length || a.anomalies.length) actions.push("Сверить учтённые операции");
+    if (p.archived) actions.push("Вернуть из архива");
+    actions.push("Готово");
+    const i = await choose("Журнал · " + a.months.length + " мес.",
+      "Расходов " + a.counts.expenses + " · ошибок чтения " + p.errors +
+      "\nПохожих пар в итоге " + a.pairs.length + " · аномалий " + a.anomalies.length +
+      "\nНа проверке " + p.queue.length + " · в архиве " + p.archived +
+      "\nМусор " + p.junk.length + " · точные копии " + p.copies.length, actions);
+    if (i < 0 || actions[i] === "Готово") return;
+    if (actions[i] === "Убрать мусор и точные копии") {
+      const ok = await choose("Убрать из журнала?",
+        "В архив на iPhone попадут только служебные уведомления и копии. Исходники останутся на телефоне. Можно вернуть всё из архива.",
+        ["В архив (" + (p.junk.length + p.copies.length) + ")"]);
+      if (ok === 0) {
+        const n = applyCleanup(p);
+        await message("В архиве ещё " + n, "Проверено. Покупки и возвраты не изменились.");
+      }
+    } else if (actions[i] === "Вернуть из архива") {
+      if (await choose("Вернуть все записи?", "Вернутся в журнал, с сохранением правок.", ["Вернуть"]) === 0)
+        restoreCleanup();
+    } else if (actions[i] === "Сверить учтённые операции") {
+      await showAudit();
+    } else {
+      await reviewAll();
+    }
+  }
+}
+
+async function reviewAll() {
+  let page = 0;
+  const size = 6;
+  while (true) {
+    const list = cleanupPlan().queue;
+    if (!list.length) return;
+    if (page * size >= list.length) page = 0;
+    const part = list.slice(page * size, (page + 1) * size);
+    const choices = part.map(e => e.day.slice(5) + " · " + e.source + " · " + reviewHint(e));
+    if (list.length > size) choices.push("Следующая страница");
+    choices.push("Назад");
+    const n = await choose("На проверке · " + list.length,
+      "Стр. " + (page + 1) + " из " + Math.ceil(list.length / size) + " · без влияния на итог", choices);
+    if (n < 0 || choices[n] === "Назад") return;
+    if (n === part.length) page = (page + 1) % Math.ceil(list.length / size);
+    else await eventDetails(part[n]);
+  }
+}
+
 // ===== MENU =====
 
 async function appMenu() {
@@ -2392,12 +2574,13 @@ async function appMenu() {
     ).length;
     const toReview = reviewQueue(localDay(new Date())).length;
 
-    const choice = await choose(
+    const selected = await choose(
       "SpendWidget v" + VERSION,
       "Итоги в " + BASE() +
         ". Alipay: " + modeName(settings().alipay) +
         ". WeChat: " + modeName(settings().wechat) + ".",
       [
+        "Разобрать и очистить журнал",
         "Предпросмотр — обзор",
         "Предпросмотр — категории",
         "Журнал / исправления",
@@ -2412,8 +2595,9 @@ async function appMenu() {
       ]
     );
 
-    if (choice < 0) return;
-
+    if (selected < 0) return;
+    if (selected === 0) { await cleanupMenu(); continue; }
+    const choice = selected - 1;
     if (choice === 0 || choice === 1) {
       const day = localDay(new Date());
       const fx = await updateFx(false);

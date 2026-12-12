@@ -15,14 +15,19 @@ const snapshot = (time, record) => ({
 async function check(name) {
   const src = fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
   const files = new Map(), labels = [], bars = [], actions = [2, -1];
+  let blockWrite = false;
   const manager = dir => ({
     documentsDirectory: () => dir, joinPath: (a,b) => a + '/' + b,
     fileExists: p => files.has(p), createDirectory() {}, async downloadFileFromiCloud() {},
     readString: p => files.get(p), writeString: (p,s) => files.set(p,s),
-    move(a,b) { files.set(b, files.get(a)); files.delete(a); }, remove: p => files.delete(p)
+    move(a,b) {
+      if (blockWrite && a.endsWith(".tmp")) throw new Error("move failed");
+      files.set(b, files.get(a)); files.delete(a);
+    }, remove: p => files.delete(p)
   });
   const cache = 'local/BodyWidget-data-v1/google.json', cloud = 'cloud/BodyWidget-google.json';
   const data = 'local/BodyWidget-data-v1/days.json';
+  const pulse = 'local/BodyWidget-data-v1/apple-rhr.json';
   let response;
   class Request { async loadJSON() { if (!response) throw new Error('offline'); return response; } }
   class Stack {
@@ -37,7 +42,7 @@ async function check(name) {
     getImage() {}
   }
   class Alert {
-    addAction() {} addCancelAction() {} async presentAlert() {}
+    addAction() {} addCancelAction() {} addDestructiveAction() {} async presentAlert() { return 0; }
     async presentSheet() { return actions.shift(); }
   }
   const context = {
@@ -59,8 +64,91 @@ async function check(name) {
   assert.equal(api.unpack({ steps: '500\n800\n500', stepsSource: 'A\nB\nA' }).steps, 1000);
   api.ingest({ steps: 1000, sleepMin: 450 });
   const before = files.get(data);
+  assert.equal(api.unpack({ steps: "500\n500", stepsSource:"A" }).steps, null);
+  assert.equal(api.unpack({ "шаги": "500\n500", stepsSource:"A\nB" }).steps, 500);
+  assert.equal(api.unpack({ sleepStage:"清醒\n深度睡眠", sleepMin:"30:00\n60:00" }).sleepMin, 60);
+  assert.equal(api.unpack({ sleepMin:"6:00:00\n6:00:00", sleepSource:"A\nA" }).sleepMin, 720);
+  assert.equal(api.unpack({ steps:[500,500], stepsSource:["A", null] }).steps, null);
+  assert.equal(api.unpack({ steps:[500,500], stepsSource:"" }).steps, null);
+  assert.equal(api.unpack({ steps:"7 532 шаг", stepsSource:"" }).steps, 7532);
+  assert.equal(api.unpack({ steps:"3454\n0" }).steps, 3454);
+  assert.equal(api.unpack({ sleepMin:"30:00", sleepStage:"" }).sleepMin, null);
+  assert.equal(api.unpack({ sleepMin:"30:00", sleepStage:[null] }).sleepMin, null);
+  assert.equal(api.unpack({ sleepMin:"30:00", sleepStage:"InBed" }).sleepMin, null);
+  assert.equal(api.unpack({ sleepMin:"30:00\n60:00", sleepStage:"REM\nDeep", sleepSource:"A" }).sleepMin, null);
+  assert.equal(api.unpack({ sleepMin:"30:00\n60:00", sleepStage:"REM\nDeep", sleepSource:"A\nB" }).sleepMin, 60);
+  assert.equal(api.unpack({ sleepMin:"30:00", sleepStage:"Бодрствование" }).sleepMin, null);
+  assert.equal(api.unpack({ sleepMin:"30:00", sleepStage:"在床時間" }).sleepMin, null);
+  api.ingest({ steps:"5000\n5000", stepsSource:"A", sleepMin:450 });
+  assert.equal(files.get(data),before);
+  assert.equal(api.unpack({ sleepMin:"6:00:00\n6:00:00", sleepSource:"A\nB" }).sleepMin, 360);
+  assert.equal(api.unpack({ sleepMin:"6:00:00\n6:00:00", sleepSource:"A" }).sleepMin, null);
+  blockWrite = true;
+  assert.throws(() => api.ingest({steps:7777}), /move failed/);
+  blockWrite = false;
+  assert.equal(files.get(data), before);
+  for (const broken of ["invalid","null","[]",'{"unknown":{}}','{"2026-06-08":null}']) {
+    files.set(data, broken);
+    assert.throws(() => api.ingest({steps:7777}), /остановлена/);
+    assert.equal(files.get(data), broken);
+  }
+  for (const suffix of [".previous", ".tmp"]) {
+    files.delete(data);
+    files.set(data + suffix, before);
+    api.ingest({steps:1000});
+    assert.equal(files.get(data),before);
+    files.delete(data + suffix);
+  }
   await api.menu();
   assert.equal(files.get(data), before, 'test menu must leave saved measurements unchanged');
+  assert(!files.has(pulse), 'test menu cannot change the last Apple sample');
+  function pulseTile(value, sub, ready) {
+    labels.length = bars.length = 0;
+    api.render();
+    const i = labels.indexOf('Пульс');
+    assert.deepEqual(labels.slice(i, i + 3), ['Пульс', value + ' уд', sub]);
+    const score = labels.indexOf('готовность ');
+    assert.equal(score === -1 ? null : labels[score + 1], ready === null ? null : String(ready));
+  }
+  const legacy = JSON.stringify({
+    [today]: { restingHR: 54, updatedAt: new Clock().toISOString() },
+    '2026-06-06': { restingHR: 105 },
+    '2026-06-07': { restingHR: 60, restingHRDay: '2026-06-07' }
+  });
+  files.set(data, legacy);
+  pulseTile(54, 'без даты', null);
+  assert(labels.includes('нет данных за сегодня'), 'old sync time does not date an undated pulse');
+  assert.equal(files.get(data), legacy, 'render must not rewrite legacy history');
+  assert.match(api.ingest({ restingHR: '63 уд/мин' }), /63.*без даты/);
+  assert.deepEqual(JSON.parse(files.get(pulse)), { restingHR: 63 });
+  api.ingest({ restingHR: 63 });
+  assert.equal(files.get(data), legacy, 'a pulse alone never refreshes the day');
+  pulseTile(63, 'без даты', null);
+  api.ingest({ restingHR: 70, steps: 950, sleepMin: 450 });
+  assert.equal(JSON.parse(files.get(data))[today].steps, 950);
+  assert.equal(JSON.parse(files.get(data))[today].restingHR, 54, 'legacy values survive updates to steps');
+  pulseTile(70, 'без даты', 91); // Only sleep contributes.
+  api.ingest({ restingHR: 60, restingHRDay: today });
+  const dated = files.get(data);
+  api.ingest({ restingHR: 87 });
+  api.ingest({ restingHR: 88, restingHRDay: '2026-06-07' });
+  assert.equal(files.get(data), dated, 'an unverified or older pulse cannot replace a dated one');
+  pulseTile(60, '=  к 7д', 84); // Equal values on two verified days count. Legacy 105 does not.
+  const datedGoogle = snapshot('07:00', { restingHR: 64 });
+  files.set(cache, JSON.stringify(datedGoogle));
+  pulseTile(64, '↑ 4 к 7д', 64);
+  assert.equal(files.get(data), dated);
+  files.set(data, before);
+  files.set(cache, JSON.stringify({ generatedAt: datedGoogle.generatedAt, days: {
+    '2026-06-07': { restingHR: 54 }
+  }}));
+  pulseTile(87, 'без даты', 91); // A fresh Google sync may contain only yesterday's pulse.
+  actions.push(3, -1);
+  await api.menu();
+  assert.deepEqual(JSON.parse(files.get(pulse)), {});
+  assert.deepEqual(JSON.parse(files.get(data)), {});
+  files.set(data, before);
+  labels.length = bars.length = 0;
   const old = snapshot('08:00', { steps: 300 });
   const current = snapshot('09:00', { steps: 900, sleepMin: 422, restingHR: 62, hrv: 42, tempDev: 'bad' });
   files.set(cache, JSON.stringify(old));
@@ -74,6 +162,10 @@ async function check(name) {
   assert.equal(merged[today].tempDev, undefined);
   response = snapshot('10:00', { hrv: 40, sleepMin: 400, steps: 1200 });
   response.days['2026-06-01'] = { hrv: 32, sleepMin: 360 };
+  blockWrite = true;
+  await api.ensureGoogle();
+  assert.equal(files.get(cache), JSON.stringify(old), 'interrupted cache replacement keeps last good snapshot');
+  blockWrite = false;
   await api.ensureGoogle();
   response = old;
   await api.ensureGoogle();
@@ -87,7 +179,7 @@ async function check(name) {
   assert.equal(api.googleDays().generatedAt, current.generatedAt);
   files.delete(cloud);
   assert.equal(api.googleDays(), null);
-  console.log(name + ' passed: sleep, steps, preview, Google fallback, seven-day baseline and chart.');
+  console.log(name + ' passed: sleep, steps, preview, dated and undated heart rate, recovery, Google fallback, seven-day baseline and chart.');
 }
 (async () => {
   for (const name of ['BodyWidget/BodyWidget.js', 'Body/Тело.js']) await check(name);

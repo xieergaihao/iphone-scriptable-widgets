@@ -1,4 +1,4 @@
-// MyDay v23 — Scriptable medium widget
+// MyDay v24 — Scriptable medium widget
 // Work calendar, today's weather, next nonempty day when today's meetings are over.
 // Set the exact calendar title in this field or in the widget Parameter.
 const WORK_CALENDAR_NAME = String(args.widgetParameter || '').trim();
@@ -55,15 +55,41 @@ function untilText(start){
 function withTimeout(promise,ms,fallback){return Promise.race([promise,new Promise(res=>Timer.schedule(ms,false,()=>res(fallback)))]);}
 function req(url,sec=6){const r=new Request(url);r.timeoutInterval=sec;return r;}
 const HOME_POS={lat:22.282,lon:114.192}; // Тин Хау — если GPS не ответил
-function readCache(){try{if(fm.fileExists(cachePath))return JSON.parse(fm.readString(cachePath));}catch(e){}return {};}
+function readJSON(manager,path,recover=false){
+  try{
+    const paths=recover?[path,path+'.previous',path+'.tmp']:[path];
+    const p=paths.find(x=>manager.fileExists(x));
+    if(p){
+      const obj=JSON.parse(manager.readString(p));
+      if(obj&&typeof obj==='object'&&!Array.isArray(obj))return obj;
+    }
+  }catch(e){}
+  return {};
+}
+function recent(ts,minutes){
+  if(!Number.isFinite(ts))return false;
+  const age=Date.now()-ts;
+  return age>=0&&age<minutes*60000;
+}
+function cachedWeather(cache){
+  const {ts,data}=cache;
+  if(!recent(ts,180)||dayStart(ts).getTime()!==dayStart(new Date()).getTime())return null;
+  if(!data||![data.temp,data.high,data.low,data.code,data.rain].every(Number.isFinite))return null;
+  if(data.warnings&&!Array.isArray(data.warnings))return null;
+  // Старые предупреждения и индекс воздуха не выдаём за текущие.
+  return recent(ts,WEATHER_CACHE_MINUTES)?data:{...data,cachedAt:hhmm(ts),warnings:[],aqhi:null,uv:null};
+}
 async function getPosition(cache){
-  if(cache.pos && Date.now()-cache.pos.ts<LOCATION_CACHE_MINUTES*60000)return cache.pos;
+  const pos=cache.pos;
+  const lastKnown=pos&&Number.isFinite(pos.lat)&&Number.isFinite(pos.lon)&&
+    Number.isFinite(pos.ts)&&pos.ts<=Date.now()?pos:{...HOME_POS,ts:0};
+  if(recent(lastKnown.ts,LOCATION_CACHE_MINUTES))return lastKnown;
   try{
     Location.setAccuracyToThreeKilometers();
     const p=await withTimeout(Location.current(),4000,null);
-    if(!p)return cache.pos||{...HOME_POS,ts:0};
+    if(!p)return lastKnown;
     return {lat:p.latitude,lon:p.longitude,ts:Date.now()};
-  }catch(e){return cache.pos||{...HOME_POS,ts:0};}
+  }catch(e){return lastKnown;}
 }
 // Сигналы Обсерватории Гонконга (тайфун, дождь, жара и т.п.)
 async function hkWarnings(pos){
@@ -86,10 +112,10 @@ async function hkAqhi(pos){
   const v=row?parseInt(String(row.aqhi),10):NaN;
   return Number.isFinite(v)?v:null;
 }
-async function getWeather(){
-  const cache=readCache();
+async function getWeather(cache=readJSON(fm,cachePath)){
+  const saved=cachedWeather(cache);
   // Кэш старого формата (без ветра) считаем устаревшим
-  if(cache.ts && Date.now()-cache.ts<WEATHER_CACHE_MINUTES*60000 && cache.data && cache.data.unit==='ms' && cache.data.tmr && 'uv' in cache.data)return cache.data;
+  if(saved&&!saved.cachedAt&&saved.unit==='ms'&&saved.tmr&&'uv' in saved)return saved;
   try{
     const pos=await getPosition(cache);
     if(!pos)throw new Error('no position');
@@ -99,10 +125,11 @@ async function getWeather(){
     const D=r.daily;if(D.time&&D.time.length>1)d.tmr={high:Math.round(D.temperature_2m_max[1]),low:Math.round(D.temperature_2m_min[1]),rain:D.precipitation_probability_max[1],wind:Math.round(D.wind_speed_10m_max[1])};
     d.uv=r.daily.uv_index_max?Math.round(r.daily.uv_index_max[0]):null;
     const ss=r.daily.sunset&&r.daily.sunset[0];if(ss)d.sunset=String(ss).slice(11,16);
-    const [w,aq]=await Promise.all([withTimeout(hkWarnings(pos).catch(()=>[]),5000,[]),withTimeout(hkAqhi(pos).catch(()=>null),5000,cache.data&&cache.data.aqhi!=null?cache.data.aqhi:null)]);
+    const [w,aq]=await Promise.all([withTimeout(hkWarnings(pos).catch(()=>[]),5000,[]),withTimeout(hkAqhi(pos).catch(()=>null),5000,null)]);
     d.warnings=w||[];d.aqhi=aq;
-    fm.writeString(cachePath,JSON.stringify({ts:Date.now(),data:d,pos}));return d;
-  }catch(e){return cache.data||null;}
+    try{fm.writeString(cachePath,JSON.stringify({ts:Date.now(),data:d,pos}));}catch(e){}
+    return d;
+  }catch(e){return cachedWeather(cache);}
 }
 async function getAgenda(){
   if(!WORK_CALENDAR_NAME)throw new Error('Укажи имя календаря в Parameter');
@@ -159,26 +186,45 @@ async function updateAvailable(){
   try{
     const dir=fm.documentsDirectory();
     const statePath=fm.joinPath(dir,'updater-state.json'), checkPath=fm.joinPath(dir,'updater-check.json');
-    const state=fm.fileExists(statePath)?JSON.parse(fm.readString(statePath)):{};
-    let check=fm.fileExists(checkPath)?JSON.parse(fm.readString(checkPath)):{};
-    if(!check.ts||Date.now()-check.ts>6*3600000){
-      const r=new Request('https://api.github.com/repos/xieergaihao/iphone-scriptable-widgets/commits/main');
-      r.headers={'Accept':'application/vnd.github.sha'};r.timeoutInterval=4;
-      const sha=(await r.loadString()).trim();
-      if(/^[0-9a-f]{40}$/.test(sha)){check={ts:Date.now(),sha};fm.writeString(checkPath,JSON.stringify(check));}
-    }
-    return !!(check.sha&&check.sha!==state.sha);
+    const state=readJSON(fm,statePath), check=readJSON(fm,checkPath);
+    const validSha=s=>typeof s==='string'&&/^[0-9a-f]{40}$/.test(s);
+    if(!validSha(state.sha))return false;
+    // Успешная установка сама проверяет версию и отменяет более старую проверку.
+    const installed=typeof state.at==='string'?Date.parse(state.at):NaN;
+    const checked=validSha(check.sha)&&recent(check.ts,360);
+    if(recent(installed,360)&&(!checked||installed>=check.ts))return false;
+    if(checked)return check.sha!==state.sha;
+    const r=new Request('https://api.github.com/repos/xieergaihao/iphone-scriptable-widgets/commits/main');
+    r.headers={'Accept':'application/vnd.github.sha'};r.timeoutInterval=4;
+    const sha=(await r.loadString()).trim();
+    if(!validSha(sha))return false;
+    try{fm.writeString(checkPath,JSON.stringify({ts:Date.now(),sha}));}catch(e){}
+    return sha!==state.sha;
   }catch(e){return false;}
 }
 // Сон за прошлую ночь из виджета «Тело»
 function lastSleep(){
+  const dir=fm.joinPath(fm.documentsDirectory(),'BodyWidget-data-v1');
+  const key=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');
+  const snapshotTime=g=>{
+    if(!g.days||typeof g.days!=='object'||Array.isArray(g.days)||!Object.keys(g.days).length)return 0;
+    return Date.parse(g.generatedAt)||0;
+  };
+  // Тот же приоритет, что у «Тела», без скачивания файла из iCloud.
+  let google=readJSON(fm,fm.joinPath(dir,'google.json'),true);
   try{
-    const p=fm.joinPath(fm.joinPath(fm.documentsDirectory(),'BodyWidget-data-v1'),'days.json');
-    if(!fm.fileExists(p))return null;
-    const d=new Date(),key=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
-    const day=JSON.parse(fm.readString(p))[key];
-    return day&&day.sleepMin?day.sleepMin:null;
-  }catch(e){return null;}
+    const ic=FileManager.iCloud(), path=ic.joinPath(ic.documentsDirectory(),'BodyWidget-google.json');
+    if(ic.fileExists(path)&&(!ic.isFileDownloaded||ic.isFileDownloaded(path))){
+      const cloud=readJSON(ic,path);
+      if(snapshotTime(cloud)>snapshotTime(google))google=cloud;
+    }
+  }catch(e){}
+  function minutes(day){
+    const n=day&&day.sleepMin;
+    return Number.isFinite(n)&&n>0&&n<=1440?Math.round(n):null;
+  }
+  const sleep=snapshotTime(google)?minutes(google.days[key]):null;
+  return sleep??minutes(readJSON(fm,fm.joinPath(dir,'days.json'),true)[key]);
 }
 const SLEEP_ALERT=360; // меньше 6 часов — показываем в шапке
 const widget=new ListWidget();
@@ -205,13 +251,14 @@ head.addSpacer();
 if(!hasUpdate)txt(head,now.toLocaleDateString('ru-RU',{day:'numeric',month:'short'}),10,C.muted);
 if(counterLine){if(!hasUpdate)head.addSpacer(8);txt(head,counterLine,10,C.mint,true);}
 widget.addSpacer(5);
-const weather=await withTimeout(getWeather(),14000,readCache().data||null);
+const weatherCache=readJSON(fm,cachePath);
+const weather=await withTimeout(getWeather(weatherCache),14000,null)??cachedWeather(weatherCache);
 if(weather){
   // Строка 1: крупная температура, состояние и диапазон; справа — завтра
   const a=widget.addStack();a.centerAlignContent();
   txt(a,weather.temp+'°',24,C.white,true);a.addSpacer(8);
   const cond=a.addStack();cond.layoutVertically();
-  txt(cond,condition(weather.code),12,C.white,true);
+  txt(cond,weather.cachedAt?'на '+weather.cachedAt:condition(weather.code),12,weather.cachedAt?C.amber:C.white,true);
   txt(cond,'↑'+weather.high+'°  ↓'+weather.low+'°',10,C.muted);
   a.addSpacer();
   if(weather.tmr){
