@@ -607,3 +607,39 @@ test('Cross-month linked refund protects the purchase from a manual edit or excl
   assert.equal(await ctx.saveJournalEdit(purchase,{status:'ignored'}),true);
   assert.equal(ctx.weekTotals(day,null).cur,0);
 });
+
+test('Alipay credit can add a location only to a recent, unique merchant and exact amount', () => {
+  function trial({store='Alipay*Demo',suffix='\\TOWN',date=day,repeat=false,close=false,source='Mox'}={}){
+    const {ctx}=setup();
+    const add=(when,raw,src='Mox')=>{
+      const e=ctx.createEvent({source:src,raw},new Date(when));
+      ctx.saveEvent(e);return e;
+    };
+    const raw='You spent CNY20 at '+store;
+    const p=add(date+'T09:00:00',raw,source);
+    if(repeat) {
+      const extra=add(date+'T09:00:30',raw,source);
+      if(close) ctx.saveOverride(extra,{status:'ignored',confirmed:true});
+    }
+    const credit=add(day+'T11:00:00','You got CNY20 refund from '+store.split('\\')[0]+suffix+'.');
+    const list=ctx.creditPlan(ctx.cleanupPlan()).matched;
+    if(list.length){
+      assert.equal(list[0].purchase.id,p.id);
+      ctx.applyCredits(list,true);
+      assert.equal(ctx.loadMonth(day).events.find(x=>x.id===credit.id).merchant,store);
+    }
+    return list.length;
+  }
+  assert.equal(trial(),1);
+  for (const opts of [{store:'Demo'}, {suffix:' Other'}, {suffix:'\\PAY 2'}, {store:'Alipay*Demo\\CITY'},
+    {date:'2026-12-22'}, {repeat:true}, {repeat:true,close:true}])
+    assert.equal(trial(opts),0,JSON.stringify(opts));
+});
+
+test('Mox network maintenance does not hide mixed payment messages',()=>{
+  const {ctx}=setup();
+  const text='FPS services and Payment Connect will be unavailable for maintenance.';
+  assert.equal(ctx.moxService(text),true);
+  for(const more of [' You spent CNY12',' Payment successful',' Fee deducted',' Refund processed'])
+    assert.equal(ctx.moxService(text+more),false);
+});

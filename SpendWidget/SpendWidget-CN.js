@@ -1,7 +1,7 @@
 // SpendWidget CN — версия для расходов в Китае: юани, только Alipay.
 // Итоги в CNY, уведомления Alipay считаются расходом, WeChat Pay игнорируется.
 // Возвраты («退款提醒») попадают на проверку, расходом не считаются.
-const VERSION = "1.14.1";
+const VERSION = "1.14.2";
 const FOLDER = "SpendWidget-data-v1";
 const MAX_TEXT = 8192;
 const DUPLICATE_WINDOW_MS = 120000;
@@ -872,7 +872,7 @@ function declinedPayment(raw) {
      /\b(?:declined|failed|unsuccessful|rejected)\b/i.test(raw));
 }
 
-// Вклад перемещает деньги между счетами. Другие переводы и возвраты остаются на проверке.
+// Только распознанные переводы и вклады. Возвраты сверяются с покупками отдельно.
 function bankMovement(source, raw) {
   if (source !== "Mox" || /\b(?:spent|refund\w*|payment|fee|charged|purchase|reversal|paid|failed)\b/i.test(raw))
     return null;
@@ -905,13 +905,15 @@ function moxService(raw) {
   // Название акции и регистрация получателя сами по себе не означают движения денег.
   const rest = s.replace(/\bdeposit mission\b/g, "mission")
     .replace(/\bearned (?:a |an |the )?bonus (?:interest )?rate\b/g, "bonus rate")
-    .replace(/\bpayment (recipient|beneficiary|payee)\b/g, "$1");
+    .replace(/\bpayment (recipient|beneficiary|payee)\b/g, "$1")
+    .replace(/\bpayment connect\b/g, "connect");
   if (/(?:[$€£¥￥]|\b(?:hkd|usd|cny|rmb|jpy|eur|gbp))\s*[\d.,]|\d\s*(?:hkd|usd|cny|rmb|jpy|eur|gbp|元)/.test(rest)) return false;
   if (/\b(?:inbound|outbound|incoming|outgoing|remittance|arrived|receiv\w*|transfer\w*|sent|send|remit\w*|credited|debit\w*|deduct\w*|spent|paid|payment|purchase\w*|charg\w*|fees?|commission\w*|refund\w*|revers\w*|withdraw\w*|deposit\w*|matur\w*|payout|balance|transaction\w*|top[ -]?up|income|repaid|repayment|rewarded|earned|disbursed|collected|settled)\b/.test(rest)) return false;
   if (/支出|转账|轉賬|收款|到账|到賬|退款|手续费|手續費|存款|списан|перевод|возврат|зачислен|комисси|вклад/.test(rest)) return false;
   return [
     /\b(?:change|update|reset|haven't changed|haven't updated|have not changed|have not updated)\b.{0,60}\bpasscode\b|\bpasscode\b.{0,60}\b(?:unchanged|changed|updated|change|update|reset)\b/,
     /\bmox invest\b.{0,60}\bmonthly (?:e-?)?statement\b.{0,60}\b(?:ready|available|issued)\b/,
+    /^💳\s*tap here to (?:explore|discover|unlock|check out|enjoy|learn|find out|apply|upgrade)\b/,
     /\bupgrade\b.{0,100}\btap here\b|\btap here\b.{0,100}\bupgrade\b/,
     /\b(?:fake staff|phishing messages?)\b/,
     /\bfps\b.{0,120}\b(?:maintenance|will be unavailable|temporarily unavailable|suspended|interruption)\b|\b(?:maintenance|suspension)\b.{0,120}\bfps\b/,
@@ -2603,21 +2605,30 @@ function moxCredit(e) {
 function creditPlan(plan) {
   const events = plan.audit.records;
   const list = plan.queue.filter(canArchive).map(e => ({e, credit:moxCredit(e)})).filter(x => x.credit);
+  // В уведомлении Mox о возврате Alipay после обратной косой черты
+  // бывает сокращённое название района. Отделяем его только у возврата.
   const shop = x => normalize(x.merchant).toLowerCase().replace(/[.,;\\ ]+$/, "");
-  const same = (a,b) => shop(a) === shop(b) && a.currency === b.currency;
+  const vendor = x => shop(x).replace(/^(alipay\*[^\\]{3,})\\[a-z]{1,24}$/, "$1").trim();
+  const same = (a,b) => vendor(a) === vendor(b) && a.currency === b.currency;
   const matched = [], unmatched = [];
   for (const {e, credit} of list) {
     const at = Date.parse(e.receivedAt);
     const candidates = events.filter(p => p.status === "expense" && p.source === e.source &&
       same(p,credit) && p.amountMinor === credit.amountMinor && Date.parse(p.receivedAt) < at);
     const single = candidates.length === 1 ? candidates[0] : null;
-    const conflict = !single || !shop(credit) || GENERIC_MERCHANTS.has(merchantKey(credit.merchant)) ||
+    const conflict = !single || !vendor(credit) || GENERIC_MERCHANTS.has(merchantKey(vendor(credit))) ||
+      (shop(single) !== shop(credit) && (shop(single) !== vendor(credit) ||
+        at - Date.parse(single.receivedAt) > 7 * 86400000)) ||
       list.some(x => x.e.id !== e.id && same(x.credit,credit) && x.credit.amountMinor === credit.amountMinor) ||
       events.some(x => x.id !== e.id && (
         (e.transactionId && x.source === e.source && x.transactionId === e.transactionId &&
           (x.status === "refund" || x.status === "review")) ||
         (x.status === "refund" && x.matchedExpense === single.id) ||
-        (x.status === "refund" && same(x,credit) && Date.parse(x.receivedAt) >= Date.parse(single.receivedAt)) ||
+        (x.status === "refund" && !x.matchedExpense && same(x,credit) &&
+          Date.parse(x.receivedAt) >= Date.parse(single.receivedAt)) ||
+        (x.source === e.source && x.amountMinor === credit.amountMinor && same(x,credit) &&
+          (x.status === "review" || (x.status === "ignored" && x.duplicateKey && x.confirmed)) &&
+          Date.parse(x.receivedAt) <= at) ||
         (x.source === e.source && x.confirmed && normalize(x.raw) === normalize(e.raw))));
     const item = {e, credit, purchase:conflict ? null : single};
     (conflict ? unmatched : matched).push(item);
@@ -2636,7 +2647,7 @@ function applyCredits(items, subtract) {
   for (const {e, credit, purchase} of live) {
     if (!canArchive(e)) throw new Error("Запись уже изменена. Повтори сверку.");
     const patch = subtract ? {
-      ...credit, status:"refund", confirmed:true, matchedExpense:purchase.id,
+      ...credit, merchant:purchase.merchant, status:"refund", confirmed:true, matchedExpense:purchase.id,
       reason:"Зачисление Mox · покупка " + purchase.day
     } : {status:"ignored", confirmed:true, reason:"Возврат Mox без однозначной покупки · не вычтен"};
     saveOverride(e, patch);
@@ -2651,7 +2662,9 @@ async function reconcileCredits(plan) {
   const rows = take ? matched : unmatched;
   const labels = rows.map(({e,credit,purchase}) => e.day.slice(5) + " · " +
     credit.merchant + " · " + formatMoney(credit.amountMinor, credit.currency) +
-    (purchase ? " ← " + purchase.day.slice(5) + " · " + formatMoney(purchase.amountMinor, purchase.currency) : ""));
+    (purchase ? " ← " + purchase.day.slice(5) + " · " +
+      (credit.merchant !== purchase.merchant ? purchase.merchant + " · " : "") +
+      formatMoney(purchase.amountMinor, purchase.currency) : ""));
   for (let page = 0; page < rows.length; page += 3) {
     const last = page + 3 >= rows.length;
     const action = take ? "Вычесть зачисленные возвраты" : "Оставить в журнале без вычета";
