@@ -1,7 +1,7 @@
 // SpendWidget CN — версия для расходов в Китае: юани, только Alipay.
 // Итоги в CNY, уведомления Alipay считаются расходом, WeChat Pay игнорируется.
 // Возвраты («退款提醒») попадают на проверку, расходом не считаются.
-const VERSION = "1.14.2";
+const VERSION = "1.14.3";
 const FOLDER = "SpendWidget-data-v1";
 const MAX_TEXT = 8192;
 const DUPLICATE_WINDOW_MS = 120000;
@@ -874,6 +874,12 @@ function declinedPayment(raw) {
 
 // Только распознанные переводы и вклады. Возвраты сверяются с покупками отдельно.
 function bankMovement(source, raw) {
+  // Просьба подтвердить платёж приходит до списания и может содержать сумму.
+  // Оставляем её в журнале. Сообщения со вторым движением требуют проверки.
+  if (source === "Mox" && raw.length < MAX_TEXT &&
+      /^(?:💳\s*)?tap here to verify the payment of (?:[a-z]{3}|hk\$)\s*[\d,.]+ for your purchase at .{1,200} on \d{4}-\d\d-\d\d [\d:]+\s*[a-z]{0,5} with mox card ending \d{4}\.?(?: any doubt call [\d +()-]+(?: or contact us via mox app\.?)?)?$/i.test(raw) &&
+      !/\b(?:spent|paid|sent|received|charged|debited|credited|transfer\w*|refund\w*|fee|approved|failed|reversal|completed)\b/i.test(raw))
+    return "Запрос подтверждения платежа Mox";
   if (source !== "Mox" || /\b(?:spent|refund\w*|payment|fee|charged|purchase|reversal|paid|failed)\b/i.test(raw))
     return null;
   if (/^(?:💰\s*)?you have successfully placed (?:a |an )?\d+[- ](?:day|week|month|year)s? time deposit of (?:HKD|USD|CNY)\s*[\d,.]+(?: with(?:out)? auto-renewal)?[.]?(?: check your time deposit advice for details[.]?)?$/i.test(raw))
@@ -903,7 +909,10 @@ function moxService(raw) {
   const s = normalize(raw).toLowerCase().replace(/[’‘]/g, "'");
   if (!s || s.length >= MAX_TEXT) return false;
   // Название акции и регистрация получателя сами по себе не означают движения денег.
-  const rest = s.replace(/\bdeposit mission\b/g, "mission")
+  const promo = /^you can now use money safe\b/.test(s) ?
+    s.replace(/\bprotection for your deposits\b/g, "protection")
+      .replace(/\brestricted from all outward transactions\b/g, "restricted") : s;
+  const rest = promo.replace(/\bdeposit mission\b/g, "mission")
     .replace(/\bearned (?:a |an |the )?bonus (?:interest )?rate\b/g, "bonus rate")
     .replace(/\bpayment (recipient|beneficiary|payee)\b/g, "$1")
     .replace(/\bpayment connect\b/g, "connect");
@@ -921,6 +930,7 @@ function moxService(raw) {
     /\b(?:need additional|update|updated|review|verify|submit|upload|provide|renew)\b.{0,80}\b(?:profile|documents?)\b|\b(?:profile|documents?)\b.{0,80}\b(?:update|updated|expired|expiring|required|verified|submitted)\b/,
     /\b(?:choose|select|pick|switch|change|set|chosen|selected)\b.{0,80}\bcash ?back\b|\bcash ?back\b.{0,60}\b(?:choice|preference|selection)\b/,
     /\b(?:apply|offer|invited|unlock|eligible|get|enjoy|try|activate)\b.{0,80}\bmox credit\b|\bmox credit\b.{0,80}\b(?:offer|apply|tap here|invitation|eligible)\b/,
+    /^(?:✅\s*)?your new (?:hkd|cny|usd) payee .{1,100} has been successfully created[.!]?$/,
     /\b(?:added|registered|registration of)\b.{0,70}\b(?:payee|beneficiary|recipient)\b|\b(?:payee|beneficiary|recipient)\b.{0,70}\b(?:added|registered|registration)\b/,
     /\bbonus (?:interest )?rate\b.{0,80}\bdeposit mission\b|\bdeposit mission\b.{0,80}\bbonus (?:interest )?rate\b/
   ].some(re => re.test(s));

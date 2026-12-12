@@ -643,3 +643,32 @@ test('Mox network maintenance does not hide mixed payment messages',()=>{
   for(const more of [' You spent CNY12',' Payment successful',' Fee deducted',' Refund processed'])
     assert.equal(ctx.moxService(text+more),false);
 });
+
+test('Mox card verification requests stay in the journal without counting as purchases', () => {
+  const {ctx}=setup();
+  for (const amount of ['CNY23.50','JPY0']) {
+    const raw='💳 Tap here to verify the payment of '+amount+' for your purchase at Example on 2027-01-03 10:00:00HKT with Mox card ending 0000. Any doubt call 000000 or contact us via Mox App.';
+    const e=ctx.createEvent({source:'Mox',raw},new Date(day+'T10:00:00'));
+    assert.equal(e.status,'ignored');
+    ctx.saveEvent({...e,status:'review'});
+    for(const extra of [' Payment approved',' Refund processed',' You spent CNY23.50 at Example',' Fee charged'])
+      assert.equal(ctx.bankMovement('Mox',raw+extra),null);
+  }
+  assert.equal(ctx.loadMonth(day).events.length,2);
+  assert.equal(ctx.reviewQueue(day).length,0);
+  assert.equal(ctx.cleanupPlan().junk.length,0);
+  ctx.saveEvent(ctx.createEvent({source:'Mox',raw:'You spent CNY23.50 at Example'},new Date(day+'T10:00:08')));
+  assert.equal(ctx.auditHistory().counts.expenses,1);
+});
+
+test('A new payee and the Money Safe introduction only qualify without a real transaction', () => {
+  const {ctx}=setup();
+  for (const raw of ['✅ Your new HKD payee DEMO has been successfully created.',
+    'You can now use Money Safe for protection for your deposits. Funds will be restricted from all outward transactions.']) {
+    assert.equal(ctx.moxService(raw),true);
+    for (const more of [' You spent CNY 23',' Transfer sent',' Money Safe withdrawal',' Refund issued',' Fee charged'])
+      assert.equal(ctx.moxService(raw+more),false);
+    const e=ctx.createEvent({source:'Mox',raw},new Date(day+'T10:00:00'));
+    assert.equal(ctx.isJunk(e),true);
+  }
+});
