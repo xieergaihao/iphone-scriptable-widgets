@@ -1,7 +1,7 @@
 // SpendWidget CN — версия для расходов в Китае: юани, только Alipay.
 // Итоги в CNY, уведомления Alipay считаются расходом, WeChat Pay игнорируется.
 // Возвраты («退款提醒») попадают на проверку, расходом не считаются.
-const VERSION = "1.14.3";
+const VERSION = "1.15.0";
 const FOLDER = "SpendWidget-data-v1";
 const MAX_TEXT = 8192;
 const DUPLICATE_WINDOW_MS = 120000;
@@ -1468,7 +1468,7 @@ function widgetMode(parameter) {
     : "CATEGORIES";
 }
 
-function categoryRows(totals) {
+function categoryRows(totals, topCount = 2) {
   const others = [
     "Покупки", "Транспорт", "Поездки",
     "Здоровье", "Услуги", "Без категории"
@@ -1477,8 +1477,8 @@ function categoryRows(totals) {
 
   return [
     ["Еда", totals["Еда"] || 0],
-    ...others.slice(0, 2),
-    ["Прочее", others.slice(2).reduce((sum, entry) => sum + entry[1], 0)]
+    ...others.slice(0, topCount),
+    ["Прочее", others.slice(topCount).reduce((sum, entry) => sum + entry[1], 0)]
   ];
 }
 
@@ -1568,7 +1568,7 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
     addText(fc, "≈ " + shortHKD(Math.round(stats.sums.month / dom * dim)), 12, COLORS.mint, true);
   }
 
-  w.addSpacer(compact ? 4 : 7);
+  w.addSpacer(compact ? 4 : categories ? 5 : 7);
 
   if (categories) {
     // CATEGORIES VIEW
@@ -1595,7 +1595,10 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
         (totals[category] || 0) + amount;
     }
 
-    const rows = categoryRows(totals);
+    // Предупреждение и узкие экраны оставляют место только для четырёх строк.
+    const rows = categoryRows(totals, compact ? 2 : 3);
+    const barColors = [COLORS.mint, new Color("94BCFF"), new Color("AFACF8"), new Color("F1A6C4")];
+    const otherColor = new Color("72899F");
     const peak = Math.max(1, ...rows.map(([, amount]) => Math.abs(amount)));
     const trackWidth = Math.max(45, Math.min(112, contentWidth - 197));
     for (const [i, [name, amount]] of rows.entries()) {
@@ -1603,7 +1606,9 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
       row.centerAlignContent();
       const title = row.addStack();
       title.size = new Size(94, 0);
-      addText(title, name, 11, i === 3 ? COLORS.soft : COLORS.text);
+      const other = i === rows.length - 1;
+      const ink = other ? COLORS.soft : COLORS.text;
+      addText(title, name, 11, ink);
       row.addSpacer();
       const track = row.addStack();
       track.size = new Size(trackWidth, 5);
@@ -1612,8 +1617,7 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
       if (amount) {
         const fill = track.addStack();
         fill.size = new Size(Math.max(3, Math.round(trackWidth * Math.abs(amount) / peak)), 5);
-        fill.backgroundColor = amount < 0 ? COLORS.warning : i === 0 ? COLORS.mint :
-          new Color(["66DFCA", "94BCFF", "AFACF8", "72899F"][i]);
+        fill.backgroundColor = amount < 0 ? COLORS.warning : other ? otherColor : barColors[i];
         fill.cornerRadius = 2.5;
         track.addSpacer();
       }
@@ -1621,9 +1625,8 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
       const value = row.addStack();
       value.size = new Size(87, 0);
       value.addSpacer();
-      addText(value, shortHKD(amount), 12,
-        amount < 0 ? COLORS.warning : i === 3 ? COLORS.soft : COLORS.text, true);
-      if (i < rows.length - 1) w.addSpacer(compact ? 3 : 5);
+      addText(value, shortHKD(amount), 12, amount < 0 ? COLORS.warning : ink, true);
+      if (!other) w.addSpacer();
     }
   } else {
     const chips = [

@@ -1,4 +1,4 @@
-// Тело v2.11 — Scriptable medium widget
+// Тело v2.12 — Scriptable medium widget
 // Сон, шаги и пульс покоя из Apple Health (туда их пишет Google Health / Fitbit).
 // Данные приходят из команды «Тело: обновить» через Run Script с параметром-словарём:
 //   steps — шаги за сегодня, sleepMin — сон за ночь в минутах, restingHR — пульс покоя.
@@ -316,6 +316,20 @@ function tile(row, title, value, sub, subColor) {
   return c;
 }
 
+function validSteps(n) { return Number.isInteger(n) && n >= 0 && n < 200000; }
+
+function stepTile(row, count, goal) {
+  if (!validSteps(count)) return tile(row, "Шаги", "—", "нет данных");
+  if (!Number.isSafeInteger(goal) || goal <= 0) return tile(row, "Шаги", fmtInt(count), "без цели");
+  const balance = count - goal;
+  // Процент в заголовке освобождает нижнюю строку для точного остатка.
+  // 7 999 из 8 000 ещё не 100%.
+  const pct = balance >= 0 ? 100 : Math.min(99, Math.round(count * 100 / goal));
+  const detail = balance < 0 ? "ещё " + fmtInt(-balance) :
+    balance > 0 ? "сверх " + fmtInt(balance) : "цель взята";
+  return tile(row, "Шаги · " + pct + "%", fmtInt(count), detail, balance >= 0 ? C.mint : C.soft);
+}
+
 // Готовность 0–100 по тому, что есть в Health: сон к цели и пульс покоя к своей норме за 7 дней.
 // Это наша оценка, не Fitbit Daily Readiness (её Google Health в Apple Health не передаёт, как и HRV).
 function readiness(today, prev, goalMin) {
@@ -368,7 +382,7 @@ function mergeGoogle(days) {
     for (const f of ["sleepMin", "hrv", "deepMin", "remMin", "resp", "tempDev"])
       if (Number.isFinite(v[f])) d[f] = v[f];
     if (typeof v.bedtime === "string") d.bedtime = v.bedtime;
-    if (Number.isFinite(v.steps)) d.steps = Math.max(v.steps, d.steps || 0);
+    if (validSteps(v.steps)) d.steps = Math.max(v.steps, validSteps(d.steps) ? d.steps : 0);
   }
   return g.generatedAt || null;
 }
@@ -469,9 +483,7 @@ function render() {
   }
   tile(row, "Пульс", shownHR != null ? shownHR + " уд" : "—", hrSub, hrColor);
   row.addSpacer();
-  // Шаги
-  const pct = today.steps != null ? Math.min(100, Math.round(today.steps / s.stepsGoal * 100)) : 0;
-  tile(row, "Шаги", fmtInt(today.steps), today.steps == null ? "нет данных" : pct + "% цели", pct >= 100 ? C.mint : C.soft);
+  stepTile(row, today.steps, s.stepsGoal);
 
   w.addSpacer(4);
 
@@ -522,7 +534,7 @@ function render() {
 async function menu() {
   while (true) {
     const a = new Alert();
-    a.title = "Тело v2.11";
+    a.title = "Тело v2.12";
     let g = "нет файла";
     try {
       await ensureGoogle();

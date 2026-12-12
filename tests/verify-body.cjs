@@ -5,6 +5,7 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const today = '2026-06-08';
 class Clock extends Date {
+  static now() { return new Clock().getTime(); }
   constructor(...args) { super(...(args.length ? args : [2026, 5, 8, 12])); }
 }
 const snapshot = (time, record) => ({
@@ -179,7 +180,44 @@ async function check(name) {
   assert.equal(api.googleDays().generatedAt, current.generatedAt);
   files.delete(cloud);
   assert.equal(api.googleDays(), null);
-  console.log(name + ' passed: sleep, steps, preview, dated and undated heart rate, recovery, Google fallback, seven-day baseline and chart.');
+  // Same three lines even at the goal, with no history writes or summing across providers.
+  const settings = 'local/BodyWidget-data-v1/settings.json';
+  function checkSteps(title, value, detail) {
+    const saved = [...files];
+    labels.length = 0;
+    api.render();
+    const i = labels.findIndex(t => t.startsWith('Шаги'));
+    assert(i >= 0);
+    assert.deepEqual(labels.slice(i, i + 3).map(t => t.replace(/[\u00a0\u202f]/g, ' ')),
+      [title, value, detail]);
+    assert.equal(labels.length - i, 4, 'the step tile still shares one row with three metrics and a footer below');
+    assert.deepEqual([...files], saved);
+  }
+  files.delete(cache);
+  files.set(data, JSON.stringify({ '2026-06-07': { steps: 12000 } }));
+  checkSteps('Шаги', '—', 'нет данных');
+  for (const steps of [-1, 200000, 12.5, null]) {
+    files.set(cache, JSON.stringify(snapshot('09:00', { steps })));
+    checkSteps('Шаги', '—', 'нет данных');
+  }
+  files.delete(cache);
+  api.ingest({steps: 0});
+  checkSteps('Шаги · 0%', '0', 'ещё 8 000');
+  api.ingest({steps: 7999});
+  checkSteps('Шаги · 99%', '7 999', 'ещё 1');
+  api.ingest({steps: 8000});
+  checkSteps('Шаги · 100%', '8 000', 'цель взята');
+  files.set(cache, JSON.stringify({
+    generatedAt: new Clock(2026, 5, 8, 8, 59).toISOString(),
+    days: { [today]: { steps: 9200, sleepMin: 420 } }
+  }));
+  checkSteps('Шаги · 100%', '9 200', 'сверх 1 200');
+  assert(labels.includes('Google · >3 ч'), 'the age warning remains visible for old Google samples');
+  files.set(settings, JSON.stringify({ stepsGoal: 10000 }));
+  checkSteps('Шаги · 92%', '9 200', 'ещё 800');
+  files.set(settings, JSON.stringify({ stepsGoal: 0 }));
+  checkSteps('Шаги', '9 200', 'без цели');
+  console.log(name + ' passed: sleep, steps and goal, preview, dated and undated heart rate, recovery, Google fallback, seven-day baseline and chart.');
 }
 (async () => {
   for (const name of ['BodyWidget/BodyWidget.js', 'Body/Тело.js']) await check(name);
