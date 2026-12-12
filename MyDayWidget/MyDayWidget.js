@@ -1,4 +1,4 @@
-// MyDay v22 — Scriptable medium widget
+// MyDay v23 — Scriptable medium widget
 // Work calendar, today's weather, next nonempty day when today's meetings are over.
 // Set the exact calendar title in this field or in the widget Parameter.
 const WORK_CALENDAR_NAME = String(args.widgetParameter || '').trim();
@@ -11,7 +11,7 @@ const AQHI_ALERT = 7;
 const UV_ALERT = 8; // УФ показываем только от этого уровня (очень высокий)
 const WIND_ALERT = 11; // м/с — сильный ветер
 const TOMORROW_FROM_HOUR = 18; // с этого часа вторая строка — прогноз на завтра
-const C = {bg:'#17191E', mint:'#5B9BEF', white:'#ECEEF1', muted:'#8E96A3', amber:'#F2A33A', line:'#2E323A', chip:'#22252B'};
+const C = {bg:'#101922', mint:'#66DFCA', white:'#F3F7FB', muted:'#A6B9CA', amber:'#FFC17A', line:'#293B4C', chip:'#1D2B38'};
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.documentsDirectory(), 'myday-weather-cache.json');
 const now = new Date();
@@ -132,7 +132,8 @@ async function getAgenda(){
 function dur(min){const h=Math.floor(min/60),m=min%60;return [h?h+' ч':'',m||!h?m+' мин':''].filter(Boolean).join(' ');}
 function freeWindow(agenda){
   if(!agenda||!agenda.isToday)return null;
-  const active=agenda.events.find(e=>e.startDate<=now&&e.endDate>now);
+  const active=agenda.events.filter(e=>e.startDate<=now&&e.endDate>now)
+    .sort((a,b)=>b.endDate-a.endDate)[0];
   const next=agenda.events.find(e=>e.startDate>now);
   if(!next)return null;
   const from=active?active.endDate:now;
@@ -181,7 +182,7 @@ function lastSleep(){
 }
 const SLEEP_ALERT=360; // меньше 6 часов — показываем в шапке
 const widget=new ListWidget();
-widget.backgroundColor=new Color(C.bg);widget.setPadding(10,14,8,14);
+widget.backgroundColor=new Color(C.bg);widget.setPadding(10,13,9,13);
 widget.url=calshow(now);
 let agenda=null, agendaError=null;
 try{agenda=await withTimeout(getAgenda(),8000,null);if(!agenda)throw new Error('Календарь не ответил вовремя');}catch(e){agendaError=e.message||'Нет доступа к календарю';}
@@ -193,8 +194,8 @@ if(!agendaError){
   else counterLine=agenda.count+' встр.';
 }
 const head=widget.addStack();head.centerAlignContent();
-const ico=head.addImage(SFSymbol.named('calendar').image);ico.imageSize=new Size(12,12);ico.tintColor=new Color(C.mint);
-head.addSpacer(6);txt(head,'Мой день',11,C.white,true);
+const ico=head.addImage(SFSymbol.named('calendar').image);ico.imageSize=new Size(14,14);ico.tintColor=new Color(C.mint);
+head.addSpacer(6);txt(head,'Мой день',13,C.white,true);
 const slept=lastSleep();
 if(slept!=null&&slept<SLEEP_ALERT){head.addSpacer(6);txt(head,'сон '+Math.floor(slept/60)+':'+String(slept%60).padStart(2,'0'),10,C.amber,true);}
 const hasUpdate=await withTimeout(updateAvailable(),5000,false);
@@ -208,7 +209,7 @@ const weather=await withTimeout(getWeather(),14000,readCache().data||null);
 if(weather){
   // Строка 1: крупная температура, состояние и диапазон; справа — завтра
   const a=widget.addStack();a.centerAlignContent();
-  txt(a,weather.temp+'°',22,C.white,true);a.addSpacer(8);
+  txt(a,weather.temp+'°',24,C.white,true);a.addSpacer(8);
   const cond=a.addStack();cond.layoutVertically();
   txt(cond,condition(weather.code),12,C.white,true);
   txt(cond,'↑'+weather.high+'°  ↓'+weather.low+'°',10,C.muted);
@@ -223,7 +224,7 @@ if(weather){
   }
   widget.addSpacer(5);
   const warn=(weather.warnings||[]).concat(weather.aqhi>=AQHI_ALERT?['воздух '+weather.aqhi+' — не бегай на улице']:[]).join(' · ');
-  if(warn){txt(widget,'⚠ '+warn,10,C.amber,true);widget.addSpacer(4);}
+  if(warn){txt(widget,'⚠ '+warn,10,C.amber,true);widget.addSpacer(3);}
   // Строка 2: показатели-плашки, равномерно на всю ширину
   const chips=[['umbrella.fill',weather.rain+'%',weather.rain>=RAIN_ALERT?C.amber:C.white]];
   if(weather.hum!=null)chips.push(['humidity.fill',weather.hum+'%',C.white]);
@@ -233,13 +234,13 @@ if(weather){
   const row=widget.addStack();row.centerAlignContent();
   chips.forEach((c,i)=>{
     if(i)row.addSpacer();
-    const ch=row.addStack();ch.centerAlignContent();ch.backgroundColor=new Color(C.chip);ch.cornerRadius=6;ch.setPadding(2,7,2,7);
+    const ch=row.addStack();ch.centerAlignContent();ch.backgroundColor=new Color(C.chip);ch.cornerRadius=8;ch.setPadding(2,6,2,6);
     const im=ch.addImage(SFSymbol.named(c[0]).image);im.imageSize=new Size(11,11);im.tintColor=new Color(c[2]===C.white?C.muted:c[2]);
     ch.addSpacer(4);txt(ch,c[1],11,c[2],true);
   });
 }
 else{txt(widget,'Погода недоступна',11,C.amber);txt(widget,'Проверь геолокацию',9,C.muted);}
-widget.addSpacer(7);
+widget.addSpacer(5);
 if(agendaError){txt(widget,agendaError,10,C.amber);txt(widget,'Проверь доступ Scriptable к календарю',9,C.muted);}
 else if(!agenda.events.length){txt(widget,agenda.finished?'Сегодня все встречи завершены':'В ближайшие 7 дней встреч нет',11,C.white);txt(widget,'Нажми, чтобы открыть календарь',9,C.muted);}
 else{
@@ -249,13 +250,13 @@ else{
   hdr.addSpacer();
   const fw=freeWindow(agenda);
   if(fw)txt(hdr,fw,9,C.amber,true);
-  widget.addSpacer(4);
+  widget.addSpacer(3);
   let firstUpcoming=true;
   for(const e of agenda.events.slice(0,3)){
     const link=meetingLink(e);
     const line=widget.addStack();line.centerAlignContent();
     line.url=link||calshow(e.startDate);
-    const bar=line.addStack();bar.size=new Size(3,15);bar.backgroundColor=e.calendar&&e.calendar.color?e.calendar.color:new Color(C.mint);
+    const bar=line.addStack();bar.size=new Size(3,14);bar.cornerRadius=1.5;bar.backgroundColor=e.calendar&&e.calendar.color?e.calendar.color:new Color(C.mint);
     line.addSpacer(7);
     // Время в одну строку: «09:00 –10:00» или «09:00 через 25 мин»
     const times=line.addStack();times.bottomAlignContent();times.size=new Size(92,0);
@@ -270,7 +271,7 @@ else{
     txt(line,e.title||'Без названия',11,C.white,true);
     line.addSpacer();
     if(link){const v=line.addImage(SFSymbol.named('video.fill').image);v.imageSize=new Size(13,13);v.tintColor=new Color(C.mint);}
-    widget.addSpacer(4);
+    if(e!==agenda.events[2])widget.addSpacer(3);
   }
   // Внизу — первая встреча завтра, только если сегодня осталось ≤2 встреч (иначе не влезает)
   if(agenda.isToday&&agenda.events.length<=2&&agenda.tomorrowFirst){

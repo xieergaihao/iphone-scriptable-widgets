@@ -1,13 +1,13 @@
-// QuickActions Fixed v4
+// QuickActions Fixed v5
 // Medium: широкие кнопки, 3 колонки × 2 ряда.
 // Без заголовка. Все существующие команды сохранены.
 
 const COLORS = {
-  background: "17191E",
-  tile: "22252B",
-  border: "2E323A",
-  accent: "5B9BEF",
-  text: "ECEEF1"
+  background: "101922",
+  tile: "1D2B38",
+  border: "293B4C",
+  accent: "66DFCA",
+  text: "F3F7FB"
 };
 
 // 4-е поле — прямая ссылка. Если заполнена, кнопка открывает
@@ -55,7 +55,7 @@ if (typeof args !== "undefined" && args.queryParameters && args.queryParameters.
 const SELF = typeof URLScheme !== "undefined" ? URLScheme.forRunningScript() : "scriptable:///run/QuickActions";
 
 const ACTIONS = [
-  ["Happ VPN",     "globe",       "QA VPN",       ""],
+  ["VPN",          "globe",       "QA VPN",       ""],
   ["Будильник",    "alarm",       "QA Alarm",     ""],
   ["Перевод",      "character.bubble", "QA Translate", "googletranslate://"],
   ["Таймер",       "timer",       "QA Timer",     ""],
@@ -70,16 +70,18 @@ function actionURL(shortcut, direct) {
     encodeURIComponent(shortcut);
 }
 
-// Размеры широких кнопок сохраняем.
-const TILE_W = 104;
-const TILE_H = 61;
+// Целые размеры для сетки без обрезания на узких экранах.
+const screen = typeof Device === "undefined" ? { width: 430, height: 932 } : Device.screenSize();
+const screenW = Math.min(screen.width, screen.height);
+const TILE_W = Math.min(104, Math.floor((screenW * 0.85 - 32) / 3));
+const TILE_H = screenW <= 375 ? 56 : 61;
 
 const GAP_X = 7;
-const GAP_Y = 9;
+const GAP_Y = 7;
 
-const ICON = 21;
+const ICON = 22;
 const LABEL_H = 16;
-const INNER_GAP = 6;
+const INNER_GAP = 4;
 
 const GRID_W = TILE_W * 3 + GAP_X * 2;
 const GRID_H = TILE_H * 2 + GAP_Y;
@@ -96,7 +98,7 @@ function labelImage(title) {
   ctx.opaque = false;
   ctx.respectScreenScale = true;
 
-  ctx.setFont(Font.semiboldSystemFont(10.5));
+  ctx.setFont(Font.semiboldSystemFont(11));
   ctx.setTextColor(new Color(COLORS.text));
   ctx.setTextAlignedCenter();
 
@@ -118,7 +120,7 @@ function addButton(row, action) {
   tile.setPadding(0, 0, 0, 0);
   tile.spacing = 0;
 
-  tile.cornerRadius = 13;
+  tile.cornerRadius = 15;
   tile.backgroundColor = new Color(COLORS.tile);
   tile.borderColor = new Color(COLORS.border);
   tile.borderWidth = 0.5;
@@ -148,7 +150,9 @@ function addButton(row, action) {
   const image = iconRow.addImage(symbol.image);
   image.imageSize = new Size(ICON, ICON);
   image.applyFittingContentMode();
-  image.tintColor = new Color(COLORS.accent);
+  const tint = { "QA Alarm": "FFC17A", "QA Timer": "FFC17A",
+                 "QA Translate": "94BCFF", "QA Slack": "94BCFF" };
+  image.tintColor = new Color(tint[shortcut] || COLORS.accent);
   image.url = url;
 
   iconRow.addSpacer((TILE_W - ICON) / 2);

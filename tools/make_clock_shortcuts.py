@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Собирает и подписывает QA Timer.shortcut и QA Alarm.shortcut (меню с пресетами + «Другое…»)."""
-import plistlib, subprocess, uuid, sys
+import argparse, plistlib, subprocess, tempfile, uuid
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parent.parent / "Shortcuts"
-OUT.mkdir(exist_ok=True)
 U = lambda: str(uuid.uuid4()).upper()
 
 
@@ -46,15 +45,15 @@ def timer(mag):
                        "WFSerializationType": "WFQuantityFieldValue"}})
 
 
-CLOCK = {"AppIntentIdentifier": "CreateAlarmIntent", "BundleIdentifier": "com.apple.clock",
-         "Name": "Clock", "TeamIdentifier": "0000000000"}
+CLOCK = {"BundleIdentifier": "com.apple.clock", "Name": "Clock", "TeamIdentifier": "0000000000"}
+LABEL = "Будильник"
 
 
-def alarm(when):
-    # реальный идентификатор экшена «Добавить будильник» (как в cherri): MobileTimerIntents.MTCreateAlarmIntent
-    return act("com.apple.mobiletimer-framework.MobileTimerIntents.MTCreateAlarmIntent", {
-        "dateComponents": when, "name": text("Будильник"), "allowsSnooze": True,
-        "ShowWhenRun": False, "AppIntentDescriptor": CLOCK})
+def clock_action(intent, **params):
+    # Для Find Alarms имя дескриптора совпадает со старым SiriKit ID.
+    descriptor = "MTGetAlarmsIntent" if intent == "GetAlarms" else intent + "Intent"
+    return act("com.apple.mobiletimer-framework.MobileTimerIntents.MT" + intent + "Intent", {
+        **params, "AppIntentDescriptor": {**CLOCK, "AppIntentIdentifier": descriptor}})
 
 
 def timer_body(t):
@@ -67,10 +66,76 @@ def timer_body(t):
 
 def alarm_body(t):
     if t != "Другое…":
-        return [alarm(text(t))]
+        return [act("is.workflow.actions.gettext", {"WFTextActionText": text(t)})]
     a = U()
     return [act("is.workflow.actions.ask", {"UUID": a, "WFAskActionPrompt": "Во сколько?", "WFInputType": "Time"}),
-            alarm(tokentext(a, "Provided Input"))]
+            act("is.workflow.actions.format.date", {
+                "WFDate": ref(a, "Provided Input"), "WFDateFormatStyle": "Custom",
+                "WFDateFormat": "HH:mm", "WFLocale": "en_US_POSIX"})]
+
+
+def variable(name, number_property=None):
+    value = {"Type": "Variable", "VariableName": name}
+    if number_property:
+        value["Aggrandizements"] = [
+            {"Type": "WFPropertyVariableAggrandizement", "PropertyName": number_property,
+             "PropertyUserInfo": {"WFLinkEntityContentPropertyUserInfoPropertyIdentifier": number_property}},
+            {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": "WFNumberContentItem"}]
+    return {"WFSerializationType": "WFTextTokenAttachment", "Value": value}
+
+
+def condition(group, mode, subject=None, **comparison):
+    params = {"GroupingIdentifier": group, "WFControlFlowMode": mode}
+    if subject:
+        params.update(WFInput={"Type": "Variable", "Variable": subject}, **comparison)
+    return act("is.workflow.actions.conditional", params)
+
+
+def alarm_actions():
+    # И пресеты, и ручной ввод дают время HH:mm. Ищем только свои одноразовые
+    # будильники, не меняя расписания, названия и звуки других будильников.
+    actions = menu(LABEL, ALARMS, alarm_body)
+    selected, split, hour, minute, found = U(), U(), U(), U(), U()
+    actions[-1]["WFWorkflowActionParameters"]["UUID"] = selected
+    actions.append(act("is.workflow.actions.text.split", {
+        "UUID": split, "text": tokentext(selected, "Menu Result"),
+        "WFTextSeparator": "Custom", "WFTextCustomSeparator": ":"}))
+    for uid, which in [(hour, "First Item"), (minute, "Last Item")]:
+        actions.append(act("is.workflow.actions.getitemfromlist", {
+            "UUID": uid, "WFInput": ref(split, "Split Text"), "WFItemSpecifier": which}))
+
+    filters = [{"Property": key, "Operator": 4, "Removable": True, "Values": values}
+               for key, values in [
+                   ("label", {"String": LABEL}),
+                   ("hours", {"Number": ref(hour, "Item from List")}),
+                   ("minutes", {"Number": ref(minute, "Item from List")})]]
+    actions.append(clock_action("GetAlarms", UUID=found, WFContentItemInputParameter="Library",
+        WFContentItemFilter={"WFSerializationType": "WFContentPredicateTableTemplate", "Value": {
+            "WFContentPredicateBoundedDate": False, "WFActionParameterFilterPrefix": 1,
+            "WFActionParameterFilterTemplates": filters}}))
+
+    # Если среди старых дублей уже есть включённый, выходим без изменений.
+    # Иначе включаем только один. Переключение on/off и удаление не используем.
+    loop, once, enabled, reuse = U(), U(), U(), U()
+    candidate = "Найденный будильник"
+    actions += [
+        act("is.workflow.actions.repeat.each", {"GroupingIdentifier": loop, "WFControlFlowMode": 0,
+                                               "WFInput": ref(found, "Alarms")}),
+        condition(once, 0, variable("Repeat Item", "repeats"), WFCondition=4, WFNumberValue=0),
+        condition(enabled, 0, variable("Repeat Item", "enabled"), WFCondition=4, WFNumberValue=1),
+        act("is.workflow.actions.exit", {}),
+        condition(enabled, 2),
+        act("is.workflow.actions.setvariable", {"WFVariableName": candidate, "WFInput": variable("Repeat Item")}),
+        condition(once, 2),
+        act("is.workflow.actions.repeat.each", {"GroupingIdentifier": loop, "WFControlFlowMode": 2}),
+        condition(reuse, 0, variable(candidate), WFCondition=100),
+        clock_action("ToggleAlarm", alarm=variable(candidate), operation="turn", state=True, ShowWhenRun=False),
+        condition(reuse, 1),
+        clock_action("CreateAlarm", dateComponents=tokentext(selected, "Menu Result"),
+                     name=text(LABEL), allowsSnooze=True, ShowWhenRun=False),
+        condition(reuse, 2),
+    ]
+    return actions
 
 
 def workflow(actions, glyph, color):
@@ -82,19 +147,32 @@ def workflow(actions, glyph, color):
 
 
 def build(name, wf):
-    raw = OUT / (name + ".unsigned.shortcut")
-    signed = OUT / (name + ".shortcut")
-    plistlib.dump(wf, raw.open("wb"), fmt=plistlib.FMT_BINARY)
-    r = subprocess.run(["shortcuts", "sign", "--mode", "anyone", "--input", str(raw), "--output", str(signed)],
-                       capture_output=True, text=True)
-    raw.unlink()
-    if r.returncode != 0:
-        sys.exit(name + ": " + r.stderr.strip())
-    print("OK", signed)
+    OUT.mkdir(exist_ok=True)
+    # При неудачной подписи оставляем предыдущий рабочий файл на месте.
+    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+        raw = Path(tmp) / (name + ".unsigned.shortcut")
+        signed = Path(tmp) / (name + ".shortcut")
+        raw.write_bytes(plistlib.dumps(wf, fmt=plistlib.FMT_BINARY))
+        subprocess.run(["shortcuts", "sign", "--mode", "anyone",
+                        "--input", str(raw), "--output", str(signed)], check=True)
+        if not signed.read_bytes().startswith(b"AEA1"):
+            raise ValueError("Ожидался подписанный файл " + name)
+        signed.replace(OUT / signed.name)
+        print("OK", OUT / signed.name)
 
 
 TIMERS = ["10 мин", "15 мин", "20 мин", "25 мин", "30 мин", "45 мин", "60 мин", "90 мин", "Другое…"]
 ALARMS = ["08:00", "08:40", "09:30", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00", "Другое…"]
 
-build("QA Timer", workflow(menu("Таймер", TIMERS, timer_body), 59446, 4282601983))
-build("QA Alarm", workflow(menu("Будильник", ALARMS, alarm_body), 59511, 4274264319))
+def alarm_workflow():
+    return workflow(alarm_actions(), 59511, 4274264319)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--only", choices=["timer", "alarm"])
+    args = parser.parse_args()
+    if args.only != "alarm":
+        build("QA Timer", workflow(menu("Таймер", TIMERS, timer_body), 59446, 4282601983))
+    if args.only != "timer":
+        build("QA Alarm", alarm_workflow())

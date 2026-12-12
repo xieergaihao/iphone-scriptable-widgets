@@ -1,0 +1,375 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(path.join(__dirname, '../SpendWidget/SpendWidget.js'), 'utf8');
+const day = '2027-01-03'; // Sunday, crossing a month and year boundary
+
+function setup() {
+  const files = new Map(), directories = new Set(), notifications = [];
+  const fm = {
+    documentsDirectory: () => '/docs',
+    joinPath: (a, b) => a + '/' + b,
+    createDirectory: p => directories.add(p),
+    fileExists: p => files.has(p) || directories.has(p),
+    isDirectory: p => directories.has(p),
+    writeString: (p, str) => files.set(p, str),
+    readString: p => files.get(p),
+    remove: p => files.delete(p),
+    move(a, b) {
+      assert(files.has(a) && !files.has(b));
+      files.set(b, files.get(a));
+      files.delete(a);
+    },
+    listContents: p => [...directories, ...files.keys()]
+      .filter(x => path.dirname(x) === p).map(x => path.basename(x))
+  };
+  let id = 0;
+  const ctx = vm.createContext({
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [day + 'T20:00:00'])); }
+    },
+    Notification: class { async schedule() { notifications.push(this); } },
+    FileManager: { local: () => fm },
+    Color: class {},
+    UUID: { string: () => 'test-' + ++id }
+  });
+  vm.runInContext(source.split('// ===== MAIN =====')[0], ctx);
+  const pay = (when, amount = 'HKD 10') => {
+    const e = ctx.createEvent({ source: 'Mox', raw: 'You spent ' + amount + ' at Test Cafe' }, new Date(when));
+    ctx.saveEvent(e);
+    return e;
+  };
+  return { ctx, pay, fm, notifications };
+}
+
+test('A corrected refund does not reactivate a duplicate across midnight', () => {
+  const { ctx, pay } = setup();
+  const first = pay('2026-12-31T23:59:40');
+  const next = pay('2027-01-01T00:00:05');
+  const status = () => ctx.loadMonth(day).events.find(e => e.id === next.id).status;
+  assert.equal(status(), 'review');
+  ctx.saveOverride(first, { status: 'refund', confirmed: true });
+  assert.equal(status(), 'review');
+  assert.equal(ctx.weekTotals(day, null).cur, -10);
+  ctx.saveOverride(next, { status: 'expense', confirmed: true });
+  assert.equal(status(), 'expense');
+  assert.equal(ctx.weekTotals(day, null).cur, 0);
+  pay('2027-01-01T00:03:00');
+  assert.equal(ctx.weekTotals(day, null).cur, 10);
+});
+
+test('Bulk cleanup leaves ambiguous Octopus amounts, refunds and unresolved purchases for review', async () => {
+  const { ctx, pay } = setup();
+  const raws = ['HK$12 for MTR. HK$9 for Bus.', 'Refund HK$100', 'Octopus · MTR'];
+  for (const raw of raws) {
+    const e = pay(day + 'T09:00:00');
+    ctx.saveEvent({ ...e, source: 'Octopus', raw, status: 'review', amountMinor: null });
+  }
+  let calls = 0;
+  ctx.choose = async (_title, _text, options) => {
+    if (calls++) return -1;
+    assert.match(options[0], /Исключить.*\(1\)/);
+    return 0;
+  };
+  await ctx.reviewMenu();
+  assert.deepEqual(Array.from(ctx.reviewQueue(day), e => e.raw).sort(), raws.slice(0, 2).sort());
+});
+
+test('Missing exchange rate cannot produce a zero-spending notification', async () => {
+  const { ctx, pay, notifications } = setup();
+  pay(day + 'T10:00:00', 'USD 20');
+  await ctx.weeklyNotify(day, null);
+  const [n] = notifications;
+  assert.match(n.title, /неполные данные/i);
+  assert.match(n.body, /USD/);
+  assert.doesNotMatch(n.title + n.body, /HK\$ 0|не было|%/);
+});
+
+test('A damaged record is reported once across the month boundary, older errors are excluded', async () => {
+  const { ctx, pay, fm, notifications } = setup();
+  for (const date of ['2026-12-31', '2026-12-09']) {
+    pay(date + 'T10:00:00');
+    fm.writeString(ctx.dayDirectory(date) + '/bad.event.json', '{');
+  }
+  await ctx.weeklyNotify(day, null);
+  assert.match(notifications[0].title, /неполные данные/i);
+  assert.match(notifications[0].body, /чтения.*1/);
+});
+
+test('An incomplete prior week suppresses comparison but keeps the current total', async () => {
+  const { ctx, pay, notifications } = setup();
+  pay('2026-12-22T12:00:00', 'USD 10');
+  pay('2026-12-23T12:00:00');
+  pay(day + 'T12:00:00');
+  await ctx.weeklyNotify(day, null);
+  assert.match(notifications[0].title, /HK\$ 10/);
+  assert.match(notifications[0].body, /прошлую неделю/);
+  assert.doesNotMatch(notifications[0].body, /%/);
+});
+
+test('Complete weekly totals include FX and refunds, compare both periods and notify once', async () => {
+  const { ctx, pay, notifications } = setup();
+  const fx = { rates: { USD: 0.125, JPY: 20 } };
+  pay('2026-12-20T12:00:00', 'HKD 999');
+  pay('2026-12-21T12:00:00', 'HKD 10');
+  pay('2026-12-27T12:00:00', 'HKD 20');
+  pay('2026-12-28T12:00:00', 'USD 10');
+  pay('2027-01-01T12:00:00', 'JPY 100');
+  ctx.saveOverride(pay(day + 'T12:00:00'), { status: 'refund', confirmed: true });
+  const summary = ctx.hkdSummary(ctx.loadPeriods(day).events, day, fx);
+  assert.equal(summary.sums.today, -10);
+  assert.equal(summary.sums.week, 75);
+  assert.equal(summary.sums.month, -5);
+  assert.equal(ctx.weekTotals(day, fx).prev, 30);
+  await ctx.weeklyNotify(day, fx);
+  await ctx.weeklyNotify(day, fx);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].title, /HK\$ 75/);
+  assert.match(notifications[0].body, /150%/);
+});
+
+test('Manual amount defaults to base currency, preserving existing transaction currency', async () => {
+  const { ctx } = setup();
+  ctx.saveSettings({ base: 'CNY' });
+  const fields = [];
+  ctx.choose = async () => 0;
+  ctx.Alert = class {
+    addTextField(label, value) { if (label === 'Валюта') fields.push(value); }
+    addAction() {}
+    addCancelAction() {}
+    async presentAlert() { return -1; }
+  };
+  await ctx.manualEntry();
+  await ctx.manualEntry({ currency: 'USD', amountMinor: 100 });
+  assert.deepEqual(fields, ['CNY', 'USD']);
+});
+
+const sample = {
+  origin: 'notification', status: 'expense', source: 'Mox',
+  merchant: 'Test Cafe', amountMinor: 1000, currency: 'HKD',
+  raw: 'You spent HKD 10 at Test Cafe', confirmed: false, day
+};
+function purchase(seconds, props = {}) {
+  return {
+    ...sample, id: 'id-' + seconds,
+    receivedAt: new Date(Date.parse(day + 'T10:00:00') + seconds * 1000).toISOString(),
+    ...props
+  };
+}
+
+test('Repeated copies and quick retries do not fill the queue or change source records', () => {
+  const { ctx, pay, fm } = setup();
+  const first = pay(day + 'T10:00:00');
+  const copy = ctx.dayDirectory(day) + '/copy.event.json';
+  fm.writeString(copy, JSON.stringify(first));
+  const next = pay(day + 'T10:00:03');
+  const events = ctx.loadMonth(day).events;
+  assert.equal(events.length, 2);
+  assert.equal(events[1].status, 'ignored');
+  assert.equal(events[1].duplicateOf, first.id);
+  assert.equal(events[1].duplicateReason, 'retry');
+  assert.equal(ctx.reviewQueue(day).length, 0);
+  assert.equal(ctx.weekTotals(day, null).cur, 10);
+  assert.equal(fm.listContents(ctx.dayDirectory(day)).length, 3);
+  assert.equal(JSON.parse(fm.readString(ctx.dayDirectory(day) + '/' + next.id + '.event.json')).status, 'expense');
+  ctx.saveOverride(next, { status: 'expense', confirmed: true });
+  assert.equal(ctx.weekTotals(day, null).cur, 20);
+});
+
+test('A transaction ID identifies a replay only within its own provider and purchase type', () => {
+  const { ctx } = setup();
+  const events = ctx.resolveDuplicates([
+    purchase(0, { transactionId: 'tx-a' }),
+    purchase(2, { transactionId: 'tx-b' }),
+    purchase(480, { transactionId: 'tx-a' }),
+    purchase(490, { transactionId: 'tx-a', source: 'PayMe' }),
+    purchase(510, { transactionId: 'tx-a', status: 'review', raw: 'Refund HKD 10' }),
+    purchase(540, { transactionId: 'tx-a', status: 'review', raw: 'Refund HKD 10' }),
+    purchase(610, { transactionId: 'tx-a', amountMinor: 1100 })
+  ]);
+  assert.deepEqual(Array.from(events, e => e.status),
+    ['expense', 'expense', 'ignored', 'expense', 'review', 'ignored', 'review']);
+  assert.equal(events[2].duplicateReason, 'transactionId');
+  assert.equal(events[2].duplicateOf, events[0].id);
+});
+
+test('Mox, Wallet, PayMe, Alipay and Octopus pairs count once and retain one review item', () => {
+  const { ctx } = setup();
+  ctx.saveSettings({ alipay: 'parse' });
+  for (const [one, two] of [
+    [{ source: 'Mox', message: 'You spent HKD 10 at Test Cafe' }, { card: 'Mox', amount: 10, merchant: 'TEST-CAFE' }],
+    [{ source: 'PayMe', message: 'You paid HK$10 to Test Cafe.' }, { source: 'Mox', message: 'You spent HKD 10 at Test Cafe' }],
+    [{ source: 'Mox', message: 'You spent CNY 10 at 全家' }, { source: 'Alipay', message: '你在全家消费了¥10.00' }],
+    [{ source: 'Octopus', message: 'HK$10.00 for MTR' }, { source: 'Wallet', amount: 10, card: 'Octopus', merchant: 'MTR' }]
+  ]) {
+    for (const inputs of [[one, two], [two, one]]) {
+      const events = inputs.map((input, i) =>
+        ctx.createEvent(ctx.unpackInput(input), new Date(day + 'T10:00:0' + i)));
+      const resolved = ctx.resolveDuplicates(events);
+      assert.deepEqual(Array.from(resolved, e => e.status), ['expense', 'review']);
+      assert.equal(resolved[1].duplicateOf, resolved[0].id);
+      assert.equal(events[1].status, 'expense');
+    }
+  }
+});
+
+test('A burst across three sources creates one review, not three charges', () => {
+  const { ctx } = setup();
+  const result = ctx.resolveDuplicates([
+    purchase(0), purchase(25, { source: 'Wallet' }), purchase(50, { source: 'PayMe' }),
+    purchase(80, { source: 'Wallet' }), purchase(121, { source: 'Wallet' })
+  ]);
+  assert.deepEqual(Array.from(result, e => e.status), ['expense', 'review', 'ignored', 'ignored', 'expense']);
+  assert.equal(result[1].duplicateReason, 'crossSource');
+  assert.equal(result[2].duplicateReason, 'additional');
+  assert.equal(result[3].duplicateOf, result[0].id);
+});
+
+test('Different merchants, currencies, manual and confirmed payments remain independent', () => {
+  const { ctx } = setup();
+  const result = ctx.resolveDuplicates([
+    purchase(0), purchase(1, { merchant: 'Other Cafe' }), purchase(2, { currency: 'USD' }),
+    purchase(3, { origin: 'manual' }), purchase(4, { confirmed: true }),
+    purchase(5, { source: 'Alipay', merchant: 'Alipay', raw: '10元' }),
+    purchase(6, { source: 'WeChat', merchant: 'WeChat', raw: '10元' }),
+    purchase(7, { source: 'Alipay', merchant: 'Alipay', raw: '支付成功 10元' })
+  ]);
+  assert(result.every(e => e.status === 'expense'));
+  const unclear = { status: 'review', raw: 'Refund HKD 50', merchant: undefined };
+  const refunds = ctx.resolveDuplicates([purchase(0, unclear), purchase(1, unclear)]);
+  assert(refunds.every(e => e.status === 'review'));
+  for (const merchant of ['Transport', 'Train', 'MTR', 'Alipay']) {
+    const pair = ctx.resolveDuplicates([purchase(0, { merchant }), purchase(2, { merchant })]);
+    assert.equal(pair[1].status, 'review');
+  }
+});
+
+test('Window uses actual elapsed time for mixed ISO offsets and includes exactly 120 seconds', () => {
+  const { ctx } = setup();
+  const events = ctx.resolveDuplicates([
+    purchase(0, { receivedAt: '2027-01-03T08:00:00+08:00' }),
+    purchase(1, { receivedAt: '2027-01-03T00:02:00Z' }),
+    purchase(2, { receivedAt: '2027-01-03T00:02:01Z', raw: 'You spent HKD 10.00 at Test Cafe' })
+  ]);
+  assert.deepEqual(Array.from(events, e => e.status), ['expense', 'review', 'expense']);
+  assert.equal(events[1].duplicateOf, 'id-0');
+});
+
+test('Legacy corrections retain the original matching key and a confirmed repeat is still payable', () => {
+  const { ctx, pay } = setup();
+  const first = pay('2026-12-31T23:59:50');
+  const next = pay('2027-01-01T00:00:20');
+  delete first.duplicateKey;
+  ctx.saveEvent(first);
+  ctx.saveOverride(first, { status: 'refund', currency: 'USD', merchant: 'Corrected', confirmed: true });
+  const original = ctx.loadMonth('2026-12-31').events[0];
+  assert.equal(original.confirmed, true);
+  assert.equal(original.duplicateKey, next.duplicateKey);
+  assert.equal(ctx.loadMonth(day).events[0].status, 'review');
+  ctx.saveOverride(next, { status: 'expense', confirmed: true });
+  assert.equal(ctx.loadMonth(day).events[0].status, 'expense');
+});
+
+test('On-device audit is read only, separates charged pairs, held pairs and retries', async () => {
+  const { ctx, pay, fm } = setup();
+  const first = pay('2026-12-31T23:59:50');
+  pay('2027-01-01T00:00:05');
+  pay(day + 'T10:00:00');
+  pay(day + 'T10:00:03');
+  pay(day + 'T10:05:00');
+  const other = pay(day + 'T10:05:40');
+  ctx.saveEvent({ ...other, source: 'Wallet', merchant: 'Different name', duplicateKey: null });
+  for (const fn of ['writeString','move','remove']) fm[fn] = () => assert.fail('Audit attempted ' + fn);
+  const a = ctx.auditHistory();
+  assert.equal(a.errors, 0);
+  assert.equal(a.months.length, 2);
+  assert.equal(a.counts.expenses, 4);
+  assert.equal(a.counts.held, 1);
+  assert.equal(a.counts.skipped, 1);
+  assert.equal(a.pairs.length, 2);
+  assert(a.pairs.every(pair => pair.every(e => e.status === 'expense')));
+  assert.equal(a.flagged[0][0].id, first.id);
+  assert.equal(a.breakdown[0][1], 1);
+  assert.equal(ctx.clockTime(first), '23:59');
+  const rows = [];
+  ctx.UITable = class { addRow(r) { rows.push(r); } async present(){} };
+  ctx.UITableRow = class { addText(title, subtitle) { Object.assign(this, {title, subtitle}); }};
+  await ctx.showAudit();
+  assert(rows.some(r => r.title.includes('Обе операции учтены · 2')));
+});
+
+test('A failed move does not undo a previously excluded transaction', () => {
+  const { ctx, pay, fm } = setup();
+  const e = pay(day + 'T10:00:00');
+  ctx.saveOverride(e, { status: 'ignored', confirmed: true });
+  const move = fm.move;
+  fm.move = (a,b) => { if (a.endsWith('.tmp')) throw Error('disk'); move(a,b); };
+  assert.throws(() => ctx.saveOverride(e, { status: 'expense' }), /disk/);
+  assert.equal(ctx.loadMonth(day).events[0].status,'ignored');
+  const path = ctx.overridePath(e);
+  move(path, path + '.previous');
+  assert.equal(ctx.loadMonth(day).events[0].status,'ignored');
+});
+
+test('Historical OTP redaction, service notices and malformed Wallet amounts', () => {
+  const {ctx, pay, fm} = setup();
+  const e = pay(day + 'T10:00:00');
+  ctx.saveEvent({...e, raw:'Your one-time password is 999999', status:'ignored'});
+  const promo = pay(day + 'T11:00:00');
+  ctx.saveEvent({...promo, raw:'Claim your HK$10 voucher', status:'review', amountMinor:null});
+  const mistake = pay(day + 'T12:00:00');
+  ctx.saveEvent({...mistake, source:'Octopus', raw:'Octopus · HK$12,40 · Train', reason:'Транзакция Wallet (Octopus)'});
+  const data = ctx.loadMonth(day);
+  assert.equal(data.errors.length,0);
+  assert(!JSON.stringify(data.events).includes('999999'));
+  assert(fm.readString(ctx.dayDirectory(day)+'/'+e.id+'.event.json').includes('999999'));
+  assert.equal(ctx.reviewQueue(day).length,0);
+  assert.equal(ctx.auditHistory().anomalies.length,1);
+});
+
+test('MTR and Train both represent a possible Octopus rail double charge', () => {
+  const {ctx} = setup();
+  const inputs = [{source:'Octopus', message:'HK$18.40 for Train'}, {card:'Octopus',merchant:'MTR',amount:'HK$18.40'}];
+  const result = ctx.resolveDuplicates(inputs.map((v,i) => ctx.createEvent(ctx.unpackInput(v),new Date(day+'T11:00:0'+i))));
+  assert.deepEqual(Array.from(result, e => e.status), ['expense','review']);
+  assert.equal(ctx.hkdSummary(result, day, null).sums.today, 18.4);
+});
+
+test('An unnamed Wallet fare alongside Octopus does not double the total in either order', () => {
+  const {ctx} = setup();
+  const one = {source:'Octopus', message:'HK$10.00 for Train'};
+  const two = {source:'Wallet', card:'Octopus', amount:'HK$10', merchant:''};
+  for (const pair of [[one,two],[two,one]]) {
+    const all = pair.map((x,i) => ctx.createEvent(ctx.unpackInput(x),new Date(day+'T11:00:0'+i)));
+    const result = ctx.resolveDuplicates(all);
+    assert.equal(result[1].status,'review');
+    assert.equal(ctx.hkdSummary(result,day,null).sums.today,10);
+    all[0].transactionId = 'a';
+    all[1].transactionId = 'b';
+    assert.equal(ctx.hkdSummary(ctx.resolveDuplicates(all),day,null).sums.today,20);
+  }
+});
+
+test('Wallet status in title, blank amount with bank message and duplicate confirmation', async () => {
+  const {ctx, pay} = setup();
+  const parse = obj => ctx.parseNotification(ctx.unpackInput(obj));
+  assert.equal(parse({source:'Wallet',card:'Octopus',amount:10,merchant:'MTR',title:'Payment declined'}).status,'ignored');
+  assert.equal(parse({source:'Mox',amount:'',message:'You spent HKD 20 at Cafe'}).amountMinor,2000);
+  const one = pay(day + 'T10:00:00');
+  ctx.saveEvent({...one,transactionId:'same'});
+  const second = {...one,id:'second',status:'review',transactionId:'same',duplicateKey:null,raw:'Purchase HKD 10'};
+  ctx.saveEvent(second);
+  const alerts = [];
+  ctx.choose = async (title, msg, options) => { alerts.push({title,msg,options}); return alerts.length === 1 ? 0 : -1; };
+  ctx.Alert = class {
+    addTextField(){} addAction(){} addCancelAction(){} async presentAlert(){return 0;}
+    textFieldValue(i){return ['10','HKD','Test Cafe'][i];}
+  };
+  await ctx.manualEntry(second);
+  assert.equal(alerts[1].title, 'Возможный повтор');
+  assert.equal(alerts[1].options[0], 'Да, учесть отдельно');
+  assert.equal(ctx.weekTotals(day,null).cur,10);
+});

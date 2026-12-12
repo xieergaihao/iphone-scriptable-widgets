@@ -1,4 +1,4 @@
-const VERSION = "1.11";
+const VERSION = "1.12";
 const FOLDER = "SpendWidget-data-v1";
 const MAX_TEXT = 8192;
 const DUPLICATE_WINDOW_MS = 120000;
@@ -16,12 +16,12 @@ const CATEGORIES = [
 ];
 
 const COLORS = {
-  bg: new Color("17191E"),
-  card: new Color("22252B"),
-  text: new Color("ECEEF1"),
-  soft: new Color("8E96A3"),
-  mint: new Color("5B9BEF"),
-  warning: new Color("F2A33A")
+  bg: new Color("101922"),
+  card: new Color("1D2B38"),
+  text: new Color("F3F7FB"),
+  soft: new Color("A6B9CA"),
+  mint: new Color("66DFCA"),
+  warning: new Color("FFC17A")
 };
 
 const FX_URL =
@@ -222,10 +222,22 @@ function atomicWrite(path, obj) {
 
   fm.writeString(tmp, JSON.stringify(obj, null, 2));
 
-  // FileManager.move в Scriptable не перезаписывает файл:
-  // сначала убираем старый, данные уже лежат во временном.
-  if (fm.fileExists(path)) fm.remove(path);
-  fm.move(tmp, path);
+  // FileManager.move не заменяет существующий файл. Сохраняем предыдущую
+  // версию до успешной установки новой, чтобы при ошибке не потерять правку.
+  const previous = path + ".previous";
+  if (fm.fileExists(previous)) {
+    if (fm.fileExists(path)) fm.remove(previous);
+    else fm.move(previous, path);
+  }
+  const replacing = fm.fileExists(path);
+  if (replacing) fm.move(path, previous);
+  try {
+    fm.move(tmp, path);
+  } catch (error) {
+    if (replacing && !fm.fileExists(path)) fm.move(previous, path);
+    throw error;
+  }
+  if (replacing) fm.remove(previous);
 }
 
 // Убирает временные файлы, оставшиеся от сбоев записи.
@@ -262,8 +274,9 @@ function saveOverride(e, patch) {
   const fm = store().fm;
   const path = overridePath(e);
 
-  const old = fm.fileExists(path)
-    ? JSON.parse(fm.readString(path))
+  const existing = fm.fileExists(path) ? path : path + ".previous";
+  const old = fm.fileExists(existing)
+    ? JSON.parse(fm.readString(existing))
     : {};
 
   atomicWrite(path, {
@@ -281,6 +294,7 @@ function validEvent(e, day) {
       typeof e.receivedAt !== "string" ||
       typeof e.raw !== "string" ||
       typeof e.source !== "string" ||
+      (e.duplicateKey != null && typeof e.duplicateKey !== "string") ||
       !Number.isFinite(new Date(e.receivedAt).getTime()) ||
       !["expense", "refund", "review", "ignored"]
         .includes(e.status))
@@ -306,47 +320,113 @@ function dedupeKey(e) {
   ].join("|");
 }
 
+const RETRY_WINDOW_MS = 10000;
+const TRANSIT_MERCHANTS = new Set(["train", "bus", "mtr", "tram", "light rail", "ferry"]);
+const GENERIC_MERCHANTS = new Set([
+  "", "wallet", "apple pay", "octopus", "transport", "alipay", "wechat", "wechat pay", "payme",
+  "mox", "sc", "unknown", "支付宝", "支付寶", "微信支付", "八達通", "八达通"
+]);
+
+// Все метки вычисляются на копиях. В журнале можно подтвердить даже
+// автоматически исключённый повтор, не меняя исходное уведомление.
+function flagDuplicate(e, first, why, review) {
+  e.duplicateOf = first.id;
+  e.duplicateReason = why;
+  e.status = review ? "review" : "ignored";
+  const what = review ? "Возможный повтор" : "Повтор уведомления";
+  e.reason = what + " (" + first.source + ", " + first.day + "). " +
+    "Если это отдельная покупка, подтверди её в журнале.";
+}
+
 function resolveDuplicates(events) {
+  const ids = new Set();
   const sorted = events.map(e => ({ ...e }))
     .sort((a, b) =>
-      a.receivedAt.localeCompare(b.receivedAt) ||
+      Date.parse(a.receivedAt) - Date.parse(b.receivedAt) ||
       a.id.localeCompare(b.id)
-    );
+    )
+    .filter(e => {
+      // Файлы-копии одного UUID представляют одну и ту же запись.
+      if (ids.has(e.id)) return false;
+      ids.add(e.id);
+      return true;
+    });
 
-  const last = new Map();
+  const transactions = new Map();
+  const texts = new Map();
+  const groups = new Map();
+  const octopus = new Map();
 
   for (const e of sorted) {
-    if (e.origin !== "notification" ||
-        !e.currency || !e.amountMinor)
-      continue;
+    if (e.origin !== "notification") continue;
+    const time = Date.parse(e.receivedAt);
+    const tx = e.transactionId;
+    // Ключ исходной покупки сохраняется и при ручной правке или возврате.
+    const key = e.duplicateKey || (e.status === "expense" ? dedupeKey(e) : null);
+    const parts = key ? key.split("|") : [];
+    // Wallet и Octopus присылают «MTR» и «Train» для одной поездки.
+    let merchant = parts[3] || "";
+    if (e.source === "Octopus" && /^(train|mtr|港鐵|港铁)$/.test(merchant)) merchant = "mtr";
+    const match = [parts[1], parts[2], merchant].join("|");
+    const placeholder = GENERIC_MERCHANTS.has(merchant);
+    const generic = placeholder || TRANSIT_MERCHANTS.has(merchant);
 
-    const key = dedupeKey(e);
-    const before = last.get(key);
-
-    const dt = before
-      ? new Date(e.receivedAt).getTime() -
-        new Date(before.receivedAt).getTime()
-      : Infinity;
-
-    if (e.status === "ignored" && e.duplicateKey) {
-      if (!before || dt > DUPLICATE_WINDOW_MS)
-        last.set(key, e);
-      continue;
+    // Идентификатор банка не сопоставляем с идентификатором другой системы.
+    // Возврат или неразобранное уведомление не приравниваем к покупке.
+    if (tx && key) {
+      const ref = JSON.stringify([e.source, tx]);
+      const prior = transactions.get(ref);
+      if (!prior) transactions.set(ref, { event: e, match });
+      else if (!e.confirmed && e.status === "expense") {
+        flagDuplicate(e, prior.event, "transactionId", match !== prior.match);
+        continue;
+      }
     }
 
-    if (e.status !== "expense") continue;
-
-    if (!e.confirmed &&
-        before &&
-        dt >= 0 &&
-        dt <= DUPLICATE_WINDOW_MS) {
-      e.status = "review";
-      e.reason =
-        "Возможный повтор уведомления. " +
-        "Не включён в расходы до подтверждения.";
-    } else {
-      last.set(key, e);
+    // Уведомление с обрезанным или скрытым текстом не идентифицирует платёж.
+    const raw = normalize(e.raw);
+    if (raw && raw.length < MAX_TEXT && !raw.startsWith("[") &&
+        (key || e.status === "review")) {
+      const signature = JSON.stringify([e.source, key, raw]);
+      const prior = texts.get(signature);
+      const distinct = prior && tx && prior.event.transactionId && tx !== prior.event.transactionId;
+      const sameTx = prior && tx && tx === prior.event.transactionId;
+      if (prior && !distinct && !e.confirmed &&
+          (sameTx || (!generic && time - prior.time <= RETRY_WINDOW_MS))) {
+        flagDuplicate(e, prior.event, sameTx ? "transactionId" : "retry", false);
+        continue;
+      }
+      texts.set(signature, { event: e, time });
     }
+
+    if (!key) continue;
+    // Если вместо магазина подставлено название сервиса, совпадения
+    // суммы недостаточно. Для поездок с одинаковой меткой нужна проверка.
+    if (placeholder && !raw) continue;
+    let groupKey = placeholder ? JSON.stringify([key, raw]) : match;
+    // При пустом поле merchant Wallet подставляет Transport. Проверяем
+    // его рядом с конкретной поездкой, не объединяя автобус с поездом.
+    if (e.source === "Octopus" && (merchant === "transport" || TRANSIT_MERCHANTS.has(merchant))) {
+      const fare = parts[1] + "|" + parts[2];
+      const lastRide = octopus.get(fare);
+      if (lastRide && time - lastRide.time <= DUPLICATE_WINDOW_MS &&
+          (merchant === "transport" || lastRide.merchant === "transport" || lastRide.merchant === merchant))
+        groupKey = lastRide.groupKey;
+      else octopus.set(fare, { time, merchant, groupKey });
+    }
+    let group = groups.get(groupKey);
+    const otherId = group && group.ids.get(e.source);
+    if (!group || time - group.time > DUPLICATE_WINDOW_MS ||
+        (tx && otherId && tx !== otherId) || (e.confirmed && e.status === "expense")) {
+      group = { first: e, time, ids: new Map(), pending: false };
+      groups.set(groupKey, group);
+    } else if (!e.confirmed && e.status === "expense") {
+      const why = group.first.source === e.source ? "sameSource" : "crossSource";
+      const extra = group.pending && !generic;
+      flagDuplicate(e, group.first, extra ? "additional" : why, !extra);
+      group.pending = true;
+    }
+    if (tx) group.ids.set(e.source, tx);
   }
 
   return sorted;
@@ -382,7 +462,11 @@ function loadMonth(day) {
         if (!validEvent(e, d))
           throw new Error("Неверная запись");
 
-        const op = overridePath(e);
+        if (e.origin === "notification" && e.status === "expense" && !e.duplicateKey)
+          e.duplicateKey = dedupeKey(e);
+
+        const file = overridePath(e);
+        const op = s.fm.fileExists(file) ? file : file + ".previous";
 
         if (s.fm.fileExists(op)) {
           const edit = JSON.parse(s.fm.readString(op));
@@ -399,6 +483,16 @@ function loadMonth(day) {
         if (!validEvent(e, d))
           throw new Error("Неверная правка");
 
+        // Старые файлы не переписываем. В журнале и новом экспорте скрываем
+        // и те коды, которые прежняя версия считала обычным сообщением банка.
+        if (hasSecurityCode(e.raw)) e.raw = "[Код подтверждения скрыт]";
+        if (e.status === "review" && !e.confirmed && !e.amountMinor && e.raw.length < MAX_TEXT) {
+          const noise = serviceNotice(e.source, normalize(e.raw));
+          if (noise || declinedPayment(e.raw)) {
+            e.status = "ignored";
+            e.reason = noise || "Платёж отклонён";
+          }
+        }
         events.push(e);
       } catch (_) {
         errors.push(d + "/" + name);
@@ -621,6 +715,7 @@ function unpackInput(value) {
 
   let source = "Unknown";
   let raw = "";
+  let transactionId;
 
   if (v && typeof v === "object" &&
       !Array.isArray(v)) {
@@ -633,31 +728,51 @@ function unpackInput(value) {
         : app
     );
 
+    // id / notificationId относятся к уведомлению, originalTransactionId
+    // у возврата может относиться к исходной покупке. Их не используем.
+    const id = v.transactionId ?? v.transactionID ?? v.transaction_id ??
+      v.TransactionId ?? v.TransactionID;
+    if (typeof id === "string" || (Number.isSafeInteger(id) && id > 0)) {
+      const key = String(id).trim();
+      if (key.length <= 256 && !/[\u0000-\u001f\u007f]/.test(key) &&
+          !/^(?:0*|none|null|undefined|unknown|n\/a|-)$/i.test(key))
+        transactionId = key;
+    }
+
     // Автоматизация «Транзакция» из Wallet передаёт готовые поля:
     // amount, merchant, card. Тогда текст разбирать не нужно.
     const amount = v.amount ?? v.Amount;
     // Ключ amount есть, но пустой — это касание Octopus на входе в метро
     // (сумма списывается на выходе). Тоже структурный путь: ingest его пропустит.
     const hasAmountKey = "amount" in v || "Amount" in v;
-    if (hasAmountKey || (amount != null && String(amount).trim())) {
+    const detail = textValue({
+      title: v.title ?? v.Title, subtitle: v.subtitle ?? v.Subtitle,
+      message: v.message ?? v.Message ?? v.body ?? v.Body ?? v.text ?? v.Text ?? ""
+    });
+    if (hasAmountKey && (String(amount ?? "").trim() || !normalize(detail))) {
       const merchant = normalize(textValue(v.merchant ?? v.Merchant ?? ""));
       const card = normalize(textValue(v.card ?? v.Card ?? ""));
-      if (source === "Unknown")
-        source = /octopus|八達通/i.test(card) ? "Octopus" : "Wallet";
-      const rawText = [card, String(amount), merchant].filter(Boolean).join(" · ");
+      if (source === "Unknown" || source === "Wallet")
+        source = /octopus|八達通|八达通/i.test(card) ? "Octopus" : "Wallet";
+      const currency = normalize(textValue(v.currency ?? v.Currency ?? ""));
+      const rawText = [card, amount == null ? "" : String(amount), currency, merchant, detail]
+        .filter(Boolean).join(" · ");
       return {
-        source,
+        source, transactionId,
         raw: rawText.slice(0, MAX_TEXT),
-        tooLong: false,
+        tooLong: rawText.length > MAX_TEXT,
         structured: {
           amount: amount == null ? "" : String(amount),
-          currency: textValue(v.currency ?? v.Currency ?? ""),
+          currency,
           merchant
         }
       };
     }
 
-    raw = textValue(v);
+    // textValue для пустого словаря иначе оставит JSON с одним именем приложения.
+    const onlyMetadata = Object.keys(v).every(k =>
+      /^(?:source|app|id|date|timestamp|notificationId|bundleIdentifier)$/i.test(k));
+    raw = onlyMetadata ? "" : textValue(v);
   } else {
     raw = textValue(v);
   }
@@ -678,36 +793,127 @@ function unpackInput(value) {
     source = "Alipay";
 
   return {
-    source,
+    source, transactionId,
     raw: raw.slice(0, MAX_TEXT),
     tooLong: raw.length > MAX_TEXT
   };
 }
 
+const WALLET_SYMBOLS = new Map([
+  ["US$", "USD"], ["S$", "SGD"], ["A$", "AUD"], ["NZ$", "NZD"],
+  ["€", "EUR"], ["£", "GBP"], ["₩", "KRW"], ["฿", "THB"], ["₫", "VND"]
+]);
+
+function walletCurrency(label, hint) {
+  const code = normalize(label).toUpperCase();
+  if (/^[¥￥]$/.test(code))
+    return hint === "JPY" ? "JPY" : "CNY";
+  if (code === "$")
+    return ["USD", "AUD", "SGD", "NZD"].includes(hint) ? hint : "HKD";
+  return currencyCode(code) || WALLET_SYMBOLS.get(code);
+}
+
+function parseWalletAmount(st) {
+  const raw = normalize(st.amount).toUpperCase();
+  const zero = { status: "ignored", reason: "Нулевая сумма", emptyAmount: true };
+  if (!raw) return zero;
+  if (/[-−–()]/.test(raw))
+    return review("Wallet: возврат или пополнение");
+
+  // Валюта может стоять до или после суммы. Разбираем поле целиком,
+  // чтобы не превратить «-HK$12» или «12.34.56» в положительный расход.
+  const m = raw.match(/^([^\d\s.,]*) *(\d(?:[\d., ]*\d)?) *([^\d\s.,]*)$/);
+  if (!m || (m[1] && m[3]))
+    return review("Wallet: неверный формат суммы");
+  const label = m[1] || m[3];
+  const declared = walletCurrency(st.currency);
+  const inline = walletCurrency(label, declared);
+  if ((normalize(st.currency) && !declared) || (label && !inline) ||
+      (declared && inline && declared !== inline))
+    return review("Wallet: неизвестная валюта или несовпадение валют");
+  const currency = declared || inline || "HKD";
+
+  // 1 234,56 / 1.234,56 / 1,234.56. Не округляем лишние знаки.
+  let value = m[2];
+  if (/^\d{1,3}(?: \d{3})+(?:[.,]\d{1,2})?$/.test(value))
+    value = value.replace(/ /g, "");
+  if (/^\d{1,3}(?:\.\d{3})+,\d{1,2}$/.test(value))
+    value = value.replace(/\./g, "");
+  if (/^\d+,\d{1,2}$/.test(value))
+    value = value.replace(",", ".");
+  if (/^0+(?:\.0{1,2})?$/.test(value)) return zero;
+  try {
+    return { currency, amountMinor: parseMinor(value, currency) };
+  } catch (e) {
+    return review(e.message);
+  }
+}
+
+function paymentFailed(raw) {
+  return /\b(declined|failed|failure|cancelled|canceled|void(?:ed)?|unsuccessful|rejected|revers(?:ed|al)|not (?:successful|paid|completed))\b|失败|失敗|取消|撤销|撤銷|未成功|交易关闭|交易關閉|未完成|未付款|待支付/i.test(raw);
+}
+
+// Только однозначный отказ. Возврат, отмена, спорный статус или смешанное
+// сообщение остаются на проверке: по ним уже могло быть списание.
+function declinedPayment(raw) {
+  if (/\b(refund(?:ed)?|reversal|reversed|chargeback|cashback|spent|paid|approved|successful|completed)\b|退款|退回|撤销|撤銷|成功|支出|消费了/i.test(raw))
+    return false;
+  return /(?:支付|交易|扣款|付款)(?:失败|失敗)/.test(raw) ||
+    (/\b(?:payment|transaction|purchase|card|charge|authorization|authorisation)\b/i.test(raw) &&
+     /\b(?:declined|failed|unsuccessful|rejected)\b/i.test(raw));
+}
+
+function serviceNotice(source, raw) {
+  const money = /\b(?:payment|refund\w*|reversal|spent|paid|debited|charged|withdraw\w*|received|transfer\w*|transaction|purchase|top[ -]?up|deposit|balance)\b|支出|消费了|扣款|支付成功|付款|交易|退款|收款|转账|轉賬|到账|充值|余额|餘額|оплат|платёж|платеж|перевод|возврат|списан/i;
+  if (/^(?:(?:your )?(?:(?:new|available|current) )?balance(?: is)?|余额|餘額|余額)\s*[:：]?\s*(?:HK\$|HKD|US\$|USD|CNY|RMB|[¥￥€£$])?\s*\d[\d.,]*(?:元)?[。!]?$/i.test(raw))
+    return "Уведомление об остатке";
+  if (money.test(raw)) return null;
+  if (/^(?:(?:you )?(?:earned|won)\b.*\b(?:reward|coupon|cashback|voucher)\b|(?:get|claim|save)\b.*\b(?:off|cashback|reward|coupon|voucher)\b|(?:special|exclusive|limited.time) offer\b|(?:点击|立即|限时)?领(?:取)?.*(?:红包|优惠券)|消费满.*(?:享优惠|立减))/i.test(raw))
+    return "Рекламное уведомление";
+  // WeChat присылает и сообщения чатов. При любых цифрах или признаках
+  // платежа сохраняем прежний разбор, в том числе режим «на проверку».
+  if (source === "WeChat" && !/[\p{N}$¥￥€£元圆块钱款币支付消费收入红包转帳账費费]|HKD|CNY|RMB|USD|pay|money|credit|debit|card|сумм|ден[еь]г/iu.test(raw))
+    return "Сообщение WeChat без признаков оплаты";
+  return null;
+}
+
+function hasSecurityCode(raw) {
+  return /\b(otp|one[- ]time (?:password|passcode|code)|verification code|security code|login code|sign[- ]?in code)\b|验证码|驗證碼|код подтверждения|одноразовый (?:код|пароль)/i.test(raw);
+}
+
 function parseNotification(input) {
   const raw = normalize(input.raw);
 
-  if (input.tooLong)
-    return review("Слишком длинное уведомление");
-
-  if (!raw ||
-      /^(notification|уведомление|\[object object\]|ok)$/i
-        .test(raw))
-    return review("Нет текста покупки");
-
-  // Служебные уведомления банка без денег: вход в аккаунт, безопасность, пароль
-  if (/\b(log ?in|sign[- ]?in|login attempt|new device|password|security alert|unusual activity|non-familiar location)\b|登入|登录|新设备|вход в/i.test(raw) &&
-      !/(HK\$|HKD|US\$|USD|CNY|RMB|[¥￥€£])\s*[0-9]/i.test(raw)) {
-    return { status: "ignored", reason: "Служебное уведомление банка" };
-  }
-
-  if (/\b(otp|one[- ]time (?:password|code)|verification code|security code)\b|验证码|驗證碼|код подтверждения/i.test(raw)) {
+  // Сначала маскируем код, даже если в тексте есть «login» или «password».
+  if (hasSecurityCode(raw)) {
     return {
       status: "ignored",
       reason: "Код подтверждения",
       redact: true
     };
   }
+
+  if (input.tooLong)
+    return review("Слишком длинное уведомление");
+
+  if (!raw ||
+      /^(?:new notification|notification|уведомление|новое уведомление|\[object object\]|\{\}|\[\]|ok)$/i
+        .test(raw))
+    return { status: "ignored", reason: "Нет текста покупки", emptyNotice: true };
+
+  // Служебные уведомления банка без денег: вход в аккаунт, безопасность, пароль
+  if (/\b(log ?in|sign[- ]?in|login attempt|new device|password|security alert|unusual activity|non-familiar location)\b|登入|登录|新设备|вход в/i.test(raw) &&
+      !input.structured &&
+      !/(HK\$|HKD|US\$|USD|CNY|RMB|[¥￥€£$])\s*[0-9]|\d\s*(?:元|HKD|USD|CNY)|refund|reversal|you spent|退款/i.test(raw)) {
+    return { status: "ignored", reason: "Служебное уведомление банка" };
+  }
+
+  if (!input.structured) {
+    const notice = serviceNotice(input.source, raw);
+    if (notice) return { status: "ignored", reason: notice, emptyNotice: true };
+  }
+  if (declinedPayment(raw))
+    return { status: "ignored", reason: "Платёж отклонён" };
 
   // Alipay / WeChat Pay: режим задаётся в настройках.
   // По умолчанию Alipay исключён (оплата через Mox, не считаем дважды).
@@ -728,39 +934,21 @@ function parseNotification(input) {
     return parseChinaPay(raw, input.source);
   }
 
+  if (paymentFailed(raw))
+    return review("Платёж не прошёл или отменён");
+
   // WALLET / готовые поля (сумма, магазин)
   if (input.structured) {
     const st = input.structured;
-    const curText = (st.currency + " " + st.amount).toUpperCase();
-    let currency = currencyCode(st.currency) ||
-      (/HK\$|HKD/.test(curText) ? "HKD" :
-        /CN[¥￥]|RMB|CNY|[¥￥]/.test(curText) ? "CNY" :
-        /US\$|USD/.test(curText) ? "USD" : "HKD");
-    const m = String(st.amount).replace(/[\s\u00a0]/g, "")
-      .match(/-?\d[\d,]*(?:\.\d+)?/);
-    if (!m) return review("Wallet: сумма не найдена");
-    const value = m[0].replace(/,/g, "");
-    if (value.startsWith("-"))
-      return review("Wallet: возврат или пополнение");
-    if (Number(value) === 0)
-      return { status: "ignored", reason: "Нулевая сумма" };
-    let amountMinor;
-    try {
-      const dp = DECIMALS[currency];
-      amountMinor = parseMinor(
-        Number(value).toFixed(dp), currency
-      );
-    } catch (e) {
-      return review(e.message);
-    }
+    const amount = parseWalletAmount(st);
+    if (amount.status) return amount;
     const merchant = st.merchant ||
       (input.source === "Octopus" ? "Transport" : input.source);
-    if (/top[ -]?up|add[ -]?value|增值|充值/i.test(merchant))
-      return review("Пополнение: не расход");
+    if (/top[ -]?up|add[ -]?value|增值|充值|refund|退款|chargeback/i.test(raw))
+      return review("Пополнение или возврат Wallet");
     return {
       status: "expense",
-      currency,
-      amountMinor,
+      ...amount,
       merchant: merchant.slice(0, 240),
       reason: "Транзакция Wallet (" + input.source + ")"
     };
@@ -793,7 +981,7 @@ function parseNotification(input) {
 
   // OCTOPUS
   if (input.source === "Octopus") {
-    if (/\b(top[ -]?up|add[ -]?value|recharge|reload|deposit|refund|reversal)\b|增值|充值|退款/i.test(raw)) {
+    if (/\b(top[ -]?up|add[ -]?value|recharge|reload|deposit|refund(?:ed)?|reversal)\b|增值|充值|退款/i.test(raw)) {
       return review(
         "Пополнение или возврат Octopus: не расход"
       );
@@ -805,17 +993,19 @@ function parseNotification(input) {
     const hits = [...raw.matchAll(re)];
 
     if (hits.length !== 1) {
-      // Запасной разбор: одна сумма HK$ в тексте — считаем поездкой/покупкой
-      const sums = [...raw.matchAll(/(?:HK\$|HKD)\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/gi)]
+      // Одна сумма бывает и в рекламе. Принимаем только известный формат
+      // «Octopus · HK$4.70 · MTR» или явное сообщение о списании.
+      const sums = [...raw.matchAll(/(?:HK\$|HKD)\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?!\d|[,.]\d)/gi)]
         .filter(m => !/balance|餘額|余额/i.test(raw.slice(Math.max(0, m.index - 20), m.index)));
-      if (sums.length === 1) {
+      const payment = /^(?:(?:Octopus|八達通|八达通)\s*·\s*|(?:you )?(?:paid|spent|deducted)\s+)(?:HK\$|HKD)\s*\d/i.test(raw);
+      if (sums.length === 1 && payment) {
         try {
           const amountMinor = parseMinor(sums[0][1], "HKD");
           if (amountMinor > 0)
             return { status: "expense", currency: "HKD", amountMinor, merchant: "Transport", reason: "Octopus: сумма без описания" };
         } catch (_) {}
       }
-      if (!sums.length)
+      if (!sums.length && !/\d|paid|spent|payment|交易|支出/i.test(raw))
         return { status: "ignored", reason: "Octopus без суммы (вход в метро)" };
       return review(
         "Неизвестный формат платежа Octopus"
@@ -852,7 +1042,7 @@ function parseNotification(input) {
   }
 
   // MOX
-  if (/\b(refund(?:ed)?|revers(?:ed|al)|declined|failed|cancelled|canceled|void(?:ed)?|unsuccessful)\b/i.test(raw)) {
+  if (/\brefund(?:ed)?\b/i.test(raw)) {
     return review("Возврат или отмена Mox");
   }
 
@@ -912,7 +1102,9 @@ function parseNotification(input) {
 // Уведомления Alipay / WeChat Pay в юанях:
 // «你在XX消费了¥25.00», «向XX付款 ¥25.00», «微信支付 ¥25.00 商户：XX».
 function parseChinaPay(raw, source) {
-  if (/退款|收款|收到|到账|转入|收入|领取|refund|received|top[ -]?up|充值/i.test(raw))
+  if (paymentFailed(raw))
+    return review(source + ": платёж не прошёл или отменён");
+  if (/退款|收款(?![方人][:：])|收到|到账|转入|收入|领取|refund|received|top[ -]?up|充值/i.test(raw))
     return review(source + ": поступление, возврат или пополнение");
 
   const re = /(?:[¥￥]|CNY|RMB|人民币)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)|([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*元/gi;
@@ -921,12 +1113,14 @@ function parseChinaPay(raw, source) {
   // Alipay: «你有一笔15.48元的支出，点击领2元电费红包» — берём сумму списания,
   // рекламные «领2元红包» игнорируем.
   const main = raw.match(/一笔\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*元\s*的?\s*(?:支出|消费|付款|交易)/);
-  if (main) amounts.add(main[1].replace(/,/g, ""));
+  if (!main && !/支出|消费了|(?:消费|付款|支付|扣款)成功|在.{1,40}消费\s*[¥￥\d]|向.{1,40}(?:付款|支付)|(?:付款给|支付给)|微信支付\s*[¥￥]\s*\d.*商[户家]|\b(?:paid|spent|payment successful)\b/i.test(raw))
+    return review(source + ": нет признаков списания");
+  if (main) amounts.add(main[1]);
   else for (const m of raw.matchAll(re)) {
     // Остаток («余额¥1,000») не считаем расходом.
-    const before = raw.slice(Math.max(0, m.index - 6), m.index);
-    if (/余额|余額|balance/i.test(before)) continue;
-    amounts.add((m[1] || m[2]).replace(/,/g, ""));
+    const before = raw.slice(Math.max(0, m.index - 20), m.index);
+    if (/(?:余额|余額|餘額|balance)\s*(?:is|为|為)?\s*[:：]?\s*$/i.test(before)) continue;
+    amounts.add(m[1] || m[2]);
   }
 
   if (amounts.size !== 1)
@@ -974,11 +1168,14 @@ function createEvent(input, now) {
     source: input.source,
     raw: parsed.redact
       ? "[Код подтверждения скрыт]"
-      : input.raw,
+      : input.tooLong ? "[Слишком длинное уведомление скрыто]" : input.raw,
     origin: "notification",
     confirmed: false,
     ...parsed
   };
+
+  if (input.transactionId && !parsed.redact && !input.tooLong)
+    e.transactionId = input.transactionId;
 
   if (e.status === "expense")
     e.duplicateKey = dedupeKey(e);
@@ -995,11 +1192,9 @@ function ingest(value) {
     return "Пусто: не записано";
 
   // Octopus в метро: на входе сумма 0, списание приходит на выходе.
-  if (input.structured) {
-    const n = Number(String(input.structured.amount).replace(/[^0-9.\-]/g, ""));
-    if (!n) return "Вход/нулевая сумма: не записано";
-  }
   const e = createEvent(input, now);
+  if (e.emptyAmount) return "Вход/нулевая сумма: не записано";
+  if (e.emptyNotice) return "Не расход: " + e.reason;
 
   saveEvent(e);
 
@@ -1226,9 +1421,10 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
 
   const w = new ListWidget();
   w.backgroundColor = COLORS.bg;
-  w.setPadding(12, 14, 10, 14);
+  w.setPadding(10, 13, 9, 13);
 
-  w.url = URLScheme.forRunningScript();
+  const scriptURL = URLScheme.forRunningScript();
+  w.url = scriptURL;
 
   w.refreshAfterDate =
     new Date(Date.now() + 30 * 60000);
@@ -1238,24 +1434,44 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
 
   const incomplete =
     stats.missing.length > 0 ||
-    data.errors.length > 0 ||
-    !fx;
+    data.errors.length > 0;
 
-  // HEADER: название слева, месяц и валюта справа
+  const reviewCount = data.events.filter(e =>
+    e.status === "review" && e.day.slice(0, 7) === day.slice(0, 7)
+  ).length;
+  const reviewURL = scriptURL + (scriptURL.includes("?") ? "&" : "?") + "view=review";
+  const screen = typeof Device === "undefined" ? { width: 390, height: 844 } : Device.screenSize();
+  const contentWidth = Math.min(325, Math.floor(Math.min(screen.width, screen.height) * 0.85) - 26);
+  const compact = incomplete || contentWidth < 300;
+
+  // Заголовок и быстрый переход в очередь проверки
   const header = w.addStack();
   header.centerAlignContent();
-  addText(header, "Расходы", 11, COLORS.text, true);
+  const icon = header.addImage(SFSymbol.named("wallet.pass.fill").image);
+  icon.imageSize = new Size(14, 14);
+  icon.tintColor = COLORS.mint;
+  header.addSpacer(5);
+  addText(header, "Расходы", 13, COLORS.text, true);
+  if (categories && reviewCount) {
+    header.addSpacer(7);
+    const badge = header.addStack();
+    badge.url = reviewURL;
+    badge.backgroundColor = COLORS.card;
+    badge.cornerRadius = 7;
+    badge.setPadding(1, 6, 1, 6);
+    addText(badge, reviewCount + " на проверку", 10, COLORS.warning, true);
+  }
   header.addSpacer();
   const monthName = new Date(day + "T12:00:00")
     .toLocaleDateString("ru-RU", { month: "long" });
-  addText(header, monthName + " · " + BASE(), 10, COLORS.soft);
+  addText(header, monthName + " · " + BASE(), 11, COLORS.soft);
 
   w.addSpacer(5);
 
   // ИТОГ МЕСЯЦА: крупно слева, прогноз справа
   const month = w.addStack();
   month.centerAlignContent();
-  addText(month, shortHKD(stats.sums.month) + (incomplete ? "*" : ""), 22, COLORS.text, true);
+  addText(month, shortHKD(stats.sums.month) + (incomplete ? "*" : ""), 24, COLORS.text, true);
   month.addSpacer(8);
   const sub = month.addStack();
   sub.layoutVertically();
@@ -1263,15 +1479,15 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
   addText(sub, stats.counts.month + " " + plural(stats.counts.month, "операция", "операции", "операций"), 10, COLORS.soft);
   month.addSpacer();
   const dom = Number(day.slice(8, 10));
-  if (dom >= 3 && stats.sums.month > 0) {
+  if (!incomplete && dom >= 3 && stats.sums.month > 0) {
     const dim = new Date(Number(day.slice(0, 4)), Number(day.slice(5, 7)), 0).getDate();
     const fc = month.addStack();
     fc.layoutVertically();
     addText(fc, "прогноз", 10, COLORS.soft, true);
-    addText(fc, "≈ " + shortHKD(Math.round(stats.sums.month / dom * dim)), 12, COLORS.text, true);
+    addText(fc, "≈ " + shortHKD(Math.round(stats.sums.month / dom * dim)), 12, COLORS.mint, true);
   }
 
-  w.addSpacer(categories ? 8 : 5);
+  w.addSpacer(compact ? 4 : 7);
 
   if (categories) {
     // CATEGORIES VIEW
@@ -1299,37 +1515,36 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
     }
 
     const rows = categoryRows(totals);
-
-    for (let i = 0; i < 4; i++) {
-      const [name, amount] = rows[i];
-
+    const peak = Math.max(1, ...rows.map(([, amount]) => Math.abs(amount)));
+    const trackWidth = Math.max(45, Math.min(112, contentWidth - 197));
+    for (const [i, [name, amount]] of rows.entries()) {
       const row = w.addStack();
       row.centerAlignContent();
-
-      addText(
-        row,
-        name,
-        11,
-        i === 3 ? COLORS.soft : COLORS.text
-      );
-
+      const title = row.addStack();
+      title.size = new Size(94, 0);
+      addText(title, name, 11, i === 3 ? COLORS.soft : COLORS.text);
       row.addSpacer();
-
-      addText(
-        row,
-        shortHKD(amount),
-        12,
-        i === 3 ? COLORS.soft : COLORS.mint,
-        true
-      );
-
-      if (i < 3) w.addSpacer(7);
+      const track = row.addStack();
+      track.size = new Size(trackWidth, 5);
+      track.backgroundColor = COLORS.card;
+      track.cornerRadius = 2.5;
+      if (amount) {
+        const fill = track.addStack();
+        fill.size = new Size(Math.max(3, Math.round(trackWidth * Math.abs(amount) / peak)), 5);
+        fill.backgroundColor = amount < 0 ? COLORS.warning : i === 0 ? COLORS.mint :
+          new Color(["66DFCA", "94BCFF", "AFACF8", "72899F"][i]);
+        fill.cornerRadius = 2.5;
+        track.addSpacer();
+      }
+      row.addSpacer();
+      const value = row.addStack();
+      value.size = new Size(87, 0);
+      value.addSpacer();
+      addText(value, shortHKD(amount), 12,
+        amount < 0 ? COLORS.warning : i === 3 ? COLORS.soft : COLORS.text, true);
+      if (i < rows.length - 1) w.addSpacer(compact ? 3 : 5);
     }
   } else {
-    // OVERVIEW: плашки на всю ширину
-    const reviewCount = data.events.filter(e =>
-      e.status === "review" && e.day.slice(0, 7) === day.slice(0, 7)
-    ).length;
     const chips = [
       ["сегодня", shortHKD(stats.sums.today), COLORS.text],
       ["7 дней", shortHKD(stats.sums.week), COLORS.text]
@@ -1342,11 +1557,11 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
       const ch = chipRow.addStack();
       ch.centerAlignContent();
       ch.backgroundColor = COLORS.card;
-      ch.cornerRadius = 6;
-      ch.setPadding(2, 7, 2, 7);
+      ch.cornerRadius = 8;
+      ch.setPadding(2, 5, 2, 5);
       // Тап по «на проверку» сразу открывает список
       if (label === "на проверку")
-        ch.url = URLScheme.forRunningScript() + "?view=review";
+        ch.url = reviewURL;
       addText(ch, label, 10, COLORS.soft);
       ch.addSpacer(4);
       addText(ch, value, 11, color, true);
@@ -1382,7 +1597,7 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
 
       points.push({
         date,
-        total: Math.max(0, total)
+        total
       });
     }
 
@@ -1397,7 +1612,7 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
     ctx.respectScreenScale = true;
 
     const max = Math.max(
-      1, ...points.map(x => x.total)
+      1, ...points.map(x => Math.abs(x.total))
     );
 
     for (let i = 0; i < 7; i++) {
@@ -1411,14 +1626,14 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
         : Math.max(
             4,
             Math.round(
-              points[i].total / max * chartMax
+              Math.abs(points[i].total) / max * chartMax
             )
           );
 
       ctx.setFillColor(
-        i === 6
+        points[i].total < 0 ? COLORS.warning : i === 6
           ? COLORS.mint
-          : new Color("3A4250")
+          : new Color("405B72")
       );
 
       ctx.fillRect(
@@ -1432,7 +1647,7 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
 
       ctx.setTextAlignedCenter();
       // Сумма за день над столбиком
-      if (points[i].total > 0) {
+      if (points[i].total !== 0) {
         ctx.setFont(Font.semiboldSystemFont(15));
         ctx.setTextColor(COLORS.text);
         ctx.drawTextInRect(
@@ -1455,7 +1670,7 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
     }
 
     const image = w.addImage(ctx.getImage());
-    image.imageSize = new Size(305, 56);
+    image.imageSize = new Size(Math.min(305, contentWidth), compact ? 47 : 54);
 
   }
 
@@ -1464,7 +1679,7 @@ function renderWidget(data, fx, mode = "CATEGORIES") {
 
     addText(
       w,
-      "* " + BASE() + ": оценка, данные могут быть неполными",
+      "* Неполные данные · " + (stats.missing.length ? "нет курса " + stats.missing.join(", ") : "ошибка чтения"),
       8,
       COLORS.warning
     );
@@ -1523,7 +1738,7 @@ async function manualEntry(original = null) {
 
   a.addTextField(
     "Валюта",
-    original && original.currency || "HKD"
+    original && original.currency || BASE()
   );
 
   a.addTextField(
@@ -1575,13 +1790,18 @@ async function manualEntry(original = null) {
     return;
   }
 
+  const seen = !kind && original && (original.duplicateOf ||
+    (original.transactionId && loadMonth(day).events.some(e =>
+      e.id !== original.id && e.status === "expense" && e.source === original.source &&
+      e.transactionId === original.transactionId)));
   const confirm = await choose(
-    "Сохранить?",
+    seen ? "Возможный повтор" : "Сохранить?",
+    (seen ? "Сходная операция уже есть в журнале. Это отдельный расход?\n\n" : "") +
     (kind ? "Возврат: " : "Расход: ") +
       formatMoney(amountMinor, currency) +
       "\n" + merchant +
       "\n" + day,
-    ["Сохранить"]
+    [seen ? "Да, учесть отдельно" : "Сохранить"]
   );
 
   if (confirm !== 0) return;
@@ -1640,7 +1860,7 @@ async function eventDetails(e) {
   const n = await choose(
     statusName(e) + " · " + amount,
     (e.merchant || e.source) +
-      "\n" + e.day +
+      "\n" + e.day + " " + clockTime(e) + " · " + e.source +
       "\n\n" + (e.reason || "") +
       "\n\nТекст:\n" +
       e.raw.slice(0, 1500),
@@ -1777,7 +1997,7 @@ async function journal() {
       t.addRow(r);
     }
 
-    for (const e of sorted.slice(0, 300)) {
+    for (const e of sorted) {
       const r = new UITableRow();
       r.height = 65;
 
@@ -1792,7 +2012,7 @@ async function journal() {
       r.addText(
         (e.merchant || e.source) +
           (amount ? " · " + amount : ""),
-        e.day + " · " + statusName(e)
+        e.day + " " + clockTime(e) + " · " + e.source + " · " + statusName(e)
       );
 
       r.onSelect = () => {
@@ -2049,6 +2269,109 @@ async function settingsMenu() {
   );
 }
 
+// Сверка работает только на телефоне, без запроса курсов, записи в журнал и экспорта.
+function clockTime(e) {
+  const date = new Date(Date.parse(e.receivedAt) + (e.utcOffsetMinutes || 0) * 60000);
+  return pad(date.getUTCHours()) + ":" + pad(date.getUTCMinutes());
+}
+
+function reviewLabel(e) {
+  if (e.duplicateOf) return "Возможный повтор";
+  if (e.source === "Unknown") return "Источник не определён";
+  if (/разбор выключен/.test(e.reason)) return "Проверка по настройкам";
+  if (/возврат|пополн|отмен|поступлен/i.test(e.reason)) return "Возврат, перевод или отмена";
+  if (/сумм|валют|знак/i.test(e.reason)) return "Сумма или валюта";
+  if (canBulkIgnore(e)) return "Служебное";
+  return "Неизвестный формат";
+}
+
+function reviewBreakdown(list) {
+  const groups = new Map();
+  for (const e of list) {
+    const key = e.source + " · " + reviewLabel(e);
+    groups.set(key, (groups.get(key) || 0) + 1);
+  }
+  return [...groups].sort((a, b) => b[1] - a[1]);
+}
+
+function auditHistory() {
+  const s = store();
+  const months = [...new Set(s.fm.listContents(s.root).filter(validDay).map(d => d.slice(0, 7)))].sort();
+  const events = [], errors = new Set();
+  for (const m of months) {
+    const data = loadMonth(m + "-01");
+    events.push(...data.events);
+    for (const path of data.errors) errors.add(path);
+  }
+
+  const counts = { expenses: 0, held: 0, skipped: 0 };
+  const pairs = [], flagged = [], anomalies = [], queue = [];
+  const byId = new Map(events.map(e => [e.id, e]));
+  const byTx = new Map(), byAmount = new Map();
+  for (const e of events.sort((a,b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt))) {
+    if (e.status === "review") queue.push(e);
+    if (e.duplicateOf) {
+      if (e.status === "review") counts.held++;
+      else counts.skipped++;
+      flagged.push([byId.get(e.duplicateOf), e]);
+    }
+    if (e.status !== "expense") continue;
+    counts.expenses++;
+    // Здесь критерий шире рабочего фильтра. Такие пары только показываем.
+    const tx = e.transactionId && JSON.stringify([e.source, e.transactionId]);
+    const key = e.currency + "|" + e.amountMinor;
+    const time = Date.parse(e.receivedAt);
+    const nearby = (byAmount.get(key) || []).filter(p => time - Date.parse(p.receivedAt) <= 600000);
+    const before = (tx && byTx.get(tx)) || nearby.find(p => {
+      if (p.source === e.source && p.transactionId && e.transactionId && p.transactionId !== e.transactionId)
+        return false;
+      const sameShop = merchantKey(p.merchant) === merchantKey(e.merchant);
+      return sameShop || (p.source !== e.source && time - Date.parse(p.receivedAt) <= DUPLICATE_WINDOW_MS);
+    });
+    if (before) pairs.push([before, e]);
+    if (tx) byTx.set(tx, e);
+    byAmount.set(key, [e, ...nearby]);
+    if (e.origin === "notification" && !e.confirmed &&
+        (paymentFailed(e.raw) || serviceNotice(e.source, e.raw) ||
+         (/Транзакция Wallet/.test(e.reason) && /(?:^|·)\s*[-−(]|\d,\d{1,2}(?!\d)/.test(e.raw))))
+      anomalies.push(e);
+  }
+  return { months, counts, pairs, flagged, anomalies, breakdown: reviewBreakdown(queue), errors: errors.size };
+}
+
+async function showAudit() {
+  const a = auditHistory();
+  const table = new UITable();
+  table.showSeparators = true;
+  function row(title, subtitle, header = false) {
+    const r = new UITableRow();
+    r.isHeader = header;
+    r.height = 66;
+    r.addText(title, subtitle);
+    table.addRow(r);
+  }
+  function item(e) {
+    if (!e) return "Исходная запись недоступна";
+    return e.day + " " + clockTime(e) + " · " + e.source + " · " + (e.merchant || "без магазина") +
+      (e.amountMinor && e.currency ? " · " + formatMoney(e.amountMinor, e.currency) : "");
+  }
+  const range = a.months.length ? a.months[0] + " — " + a.months[a.months.length - 1] : "Нет записей";
+  row("Повторы · " + range, "Учтено расходов — " + a.counts.expenses + ". Ошибок чтения — " + a.errors, true);
+  row("Обе операции учтены · " + a.pairs.length,
+    "Сходные суммы и магазины за 10 минут или разные источники за 2 минуты. Это повод сверить журнал.", true);
+  for (const [first, second] of a.pairs.reverse()) row(item(first), item(second));
+  if (a.anomalies.length) {
+    row("Стоит сверить сумму или статус · " + a.anomalies.length, "Признаки ошибки в старом уведомлении", true);
+    for (const e of a.anomalies.reverse()) row(item(e), "Проверь исходное списание в журнале");
+  }
+  row("Вторая запись не учтена", "На проверке — " + a.counts.held + ". Исключено — " + a.counts.skipped, true);
+  for (const [first, second] of a.flagged.reverse()) row(item(first), statusName(second) + " · " + item(second));
+  row("Причины проверки за все месяцы", "Ни одна из этих записей не увеличивает итог", true);
+  for (const [reason, n] of a.breakdown) row(reason, String(n));
+  row("Журнал не изменён", "Для исправления открой «Журнал / исправления» и выбери месяц.");
+  await table.present();
+}
+
 // ===== MENU =====
 
 async function appMenu() {
@@ -2073,7 +2396,8 @@ async function appMenu() {
         "Экспорт JSON",
         "Обновить курс " + BASE(),
         "Настройки: валюта и Alipay/WeChat",
-        "На проверку (" + toReview + ")"
+        "На проверку (" + toReview + ")",
+        "Проверить повторы"
       ]
     );
 
@@ -2130,6 +2454,9 @@ async function appMenu() {
 
     if (choice === 9)
       await reviewMenu();
+
+    if (choice === 10)
+      await showAudit();
   }
 }
 
@@ -2140,6 +2467,15 @@ function reviewQueue(day) {
     .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
 }
 
+function canBulkIgnore(e) {
+  // Пустое поле суммы бывает и у нераспознанных платежей. Оставляем
+  // пользователю все записи с цифрами, обрезанным текстом или спорным статусом.
+  if (e.amountMinor || !e.raw || e.raw.length >= MAX_TEXT || /\p{N}/u.test(e.raw))
+    return false;
+  if (!["Octopus", "Mox", "SC"].includes(e.source)) return false;
+  return parseNotification({ source: e.source, raw: e.raw, tooLong: false }).status === "ignored";
+}
+
 async function reviewMenu() {
   while (true) {
     const list = reviewQueue(localDay(new Date()));
@@ -2147,17 +2483,17 @@ async function reviewMenu() {
       await message("На проверку", "Всё разобрано");
       return;
     }
-    // Мусор: Octopus без суммы и служебные уведомления (вход в банк и т.п.)
-    const junk = list.filter(e => !e.amountMinor &&
-      (e.source === "Octopus" || parseNotification({ source: e.source, raw: e.raw, tooLong: false }).status === "ignored"));
+    const junk = list.filter(canBulkIgnore);
+    const breakdown = reviewBreakdown(list);
     const options = list.map(e =>
         e.day.slice(8, 10) + "." + e.day.slice(5, 7) + " · " +
         (e.amountMinor && e.currency ? formatMoney(e.amountMinor, e.currency) : "без суммы") +
-        " · " + (e.merchant || e.source));
-    if (junk.length) options.unshift("Исключить мусор: Octopus без суммы и служебные (" + junk.length + ")");
+        " · " + (e.merchant || e.source) + " · " + reviewLabel(e));
+    if (junk.length) options.unshift("Исключить служебные уведомления без сумм (" + junk.length + ")");
     const n = await choose(
       "На проверку: " + list.length,
-      "Подтверди как расход или исключи",
+      breakdown.slice(0, 4).map(([key, count]) => key + " — " + count).join("\n") +
+        "\nВ итог пока не входят",
       options
     );
     if (n < 0) return;
@@ -2177,13 +2513,23 @@ function weekTotals(day, fx) {
   const dayAt = n => localDay(new Date(d.getFullYear(), d.getMonth(), d.getDate() - n, 12));
   const from = dayAt(13), mid = dayAt(6);
   const months = [...new Set([from.slice(0, 7), mid.slice(0, 7), day.slice(0, 7)])];
-  const events = months.flatMap(m => loadMonth(m + "-01").events);
+  const data = months.map(m => loadMonth(m + "-01"));
+  const errors = new Set(data.flatMap(m => m.errors).filter(path => {
+    const date = path.slice(0, 10);
+    return date >= from && date <= day;
+  }));
+  const missing = new Set();
+  let currentIncomplete = [...errors].some(path => path.slice(0, 10) >= mid);
   let cur = 0, prev = 0;
   const cats = {};
-  for (const e of events) {
+  for (const e of data.flatMap(m => m.events)) {
     if (!["expense", "refund"].includes(e.status) || e.day < from || e.day > day) continue;
     const a = hkdOf(e, fx);
-    if (a === null) continue;
+    if (a === null) {
+      missing.add(e.currency);
+      if (e.day >= mid) currentIncomplete = true;
+      continue;
+    }
     if (e.day >= mid) {
       cur += a;
       const c = categoryOf(e.merchant || "");
@@ -2191,7 +2537,7 @@ function weekTotals(day, fx) {
     } else prev += a;
   }
   const top = Object.entries(cats).sort((x, y) => y[1] - x[1])[0];
-  return { cur, prev, top };
+  return { cur, prev, top, missing: Array.from(missing), errors: errors.size, currentIncomplete };
 }
 
 async function weeklyNotify(day, fx) {
@@ -2202,10 +2548,18 @@ async function weeklyNotify(day, fx) {
   if (s.fm.fileExists(flag) && s.fm.readString(flag).trim() === day) return;
   const t = weekTotals(day, fx);
   const n = new Notification();
-  n.title = "Расходы за неделю: " + shortHKD(Math.round(t.cur));
   const parts = [];
-  if (t.top) parts.push("Больше всего — " + t.top[0] + " (" + shortHKD(Math.round(t.top[1])) + ")");
-  if (t.prev > 0) {
+  if (t.currentIncomplete) {
+    n.title = "Расходы за неделю — неполные данные";
+  } else {
+    n.title = "Расходы за неделю: " + shortHKD(Math.round(t.cur));
+    if (t.top) parts.push("Больше всего — " + t.top[0] + " (" + shortHKD(Math.round(t.top[1])) + ")");
+  }
+  if (t.missing.length || t.errors) {
+    if (!t.currentIncomplete) parts.push("Неполные данные за прошлую неделю");
+    if (t.missing.length) parts.push("Нет курса для " + t.missing.join(", "));
+    if (t.errors) parts.push("Ошибок чтения в журнале — " + t.errors);
+  } else if (t.prev > 0) {
     const ch = Math.round((t.cur - t.prev) / t.prev * 100);
     parts.push((ch >= 0 ? "▲ " : "▼ ") + Math.abs(ch) + "% к прошлой неделе");
   }
@@ -2258,7 +2612,6 @@ async function main() {
 
   if (config.runsInApp) {
     cleanupTmp();
-    await updateFx(false);
     if (args.queryParameters && args.queryParameters.view === "review") {
       await reviewMenu();
       return;

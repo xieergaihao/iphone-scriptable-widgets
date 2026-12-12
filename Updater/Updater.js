@@ -1,4 +1,4 @@
-// Updater v4: ставит свежие скрипты из GitHub.
+// Updater v5: ставит свежие скрипты из GitHub.
 // Находит скрипт по содержимому, а не только по имени:
 // если QuickActions у тебя лежит как «Untitled Script», обновит его.
 // Историю расходов не трогает.
@@ -16,10 +16,13 @@ try {
 } catch (_) {}
 const RAW = "https://raw.githubusercontent.com/" + REPO + "/" + REF + "/";
 
+// Обе сборки используют одну папку. Имя скрипта на телефоне может быть любым.
+const SPEND = new RegExp("const FOLDER = \"Spend" + "Widget-data-v1\"");
+const CN = /^\s*\/\/\s*SpendWidget CN\b/m;
 // [путь в репозитории, имя по умолчанию, признак в коде]
 const FILES = [
-  ["SpendWidget/SpendWidget.js", "SpendWidget",
-    new RegExp("const FOLDER = \"Spend" + "Widget-data-v1\"")],
+  ["SpendWidget/SpendWidget.js", "SpendWidget", SPEND],
+  ["SpendWidget/SpendWidget-CN.js", "SpendWidget-CN", SPEND],
   ["QuickActions/QuickActions.js", "QuickActions", /^\/\/ QuickActions/],
   ["MyDayWidget/MyDayWidget.js", "MyDay", /^\s*\/\/ MyDay v/],
   ["BodyWidget/BodyWidget.js", "BodyWidget", /^\/\/ BodyWidget v/],
@@ -52,9 +55,29 @@ function localScripts() {
 
 const report = [];
 const scripts = localScripts();
+let failed = false;
 
 for (const [path, defaultName, sign] of FILES) {
   try {
+    if (scripts.some(s => s.name === defaultName && s.code == null))
+      throw new Error("Не удалось прочитать файл. Загрузи его из iCloud и повтори.");
+
+    let targets = scripts.filter(s => s.code && sign.test(s.code.replace(
+      /^\s*\/\/ Variables used by Scriptable\.[^\n]*\n(?:\s*\/\/ (?:These must be|icon-color:)[^\n]*\n)*/i, ""
+    )));
+    if (sign === SPEND) {
+      const cn = defaultName === "SpendWidget-CN";
+      const installed = targets.length || scripts.some(s => s.name === "SpendWidget-CN");
+      targets = targets.filter(s => CN.test(s.code) === cn);
+      // При первой установке ставим обычную версию, далее обновляем только имеющиеся.
+      if (!targets.length && (cn || installed)) continue;
+    }
+    if (!targets.length) {
+      const target = fm.joinPath(dir, defaultName + ".js");
+      if (fm.fileExists(target)) throw new Error("Файл уже есть, но скрипт не распознан");
+      targets = [{ name: defaultName, path: target, code: null }];
+    }
+
     const req = new Request(RAW + encodeURI(path) + "?t=" + Date.now());
     req.timeoutInterval = 15;
     const code = await req.loadString();
@@ -64,17 +87,6 @@ for (const [path, defaultName, sign] of FILES) {
 
     // Синтаксис проверяем до записи, чтобы не сломать рабочий скрипт.
     new (Object.getPrototypeOf(async function () {}).constructor)(code);
-
-    let targets = scripts.filter(s =>
-      s.code && sign.test(s.code)
-    );
-
-    if (!targets.length)
-      targets = [{
-        name: defaultName,
-        path: fm.joinPath(dir, defaultName + ".js"),
-        code: null
-      }];
 
     for (const t of targets) {
       if (t.code === code) {
@@ -87,12 +99,13 @@ for (const [path, defaultName, sign] of FILES) {
       report.push((t.code === null ? "+ " : "↑ ") + t.name);
     }
   } catch (e) {
+    failed = true;
     report.push("✗ " + path + ": " + e.message);
   }
 }
 
 // Запоминаем установленную версию: «Мой день» по ней понимает, что есть обновление
-if (REF !== "main") {
+if (!failed && REF !== "main") {
   try {
     const lfm = FileManager.local();
     lfm.writeString(lfm.joinPath(lfm.documentsDirectory(), "updater-state.json"),
@@ -107,10 +120,15 @@ if (config.runsInApp) {
   a.title = "Обновление";
   a.message = text +
     "\n\n↑ обновлён · + установлен · = без изменений" +
-    "\n\nВиджет на экране подхватит новый код при следующем обновлении. " +
-    "Чтобы сразу: зажми виджет → «Изменить» → выбери скрипт заново.";
-  a.addAction("OK");
-  await a.presentAlert();
+    "\n\nБудильник и VPN обновляются отдельно. Открой скачанный файл в «Командах» и выбери «Заменить».";
+  a.addAction("Скачать QA Alarm");
+  a.addAction("Скачать QA VPN");
+  a.addCancelAction("Готово");
+  const choice = await a.presentSheet();
+  if (choice === 0 || choice === 1) {
+    const name = choice === 0 ? "QA Alarm" : "QA VPN";
+    Safari.open(RAW + "Shortcuts/" + encodeURIComponent(name) + ".shortcut");
+  }
 } else {
   Script.setShortcutOutput(text);
 }

@@ -1,91 +1,94 @@
 #!/usr/bin/env python3
-"""QA VPN.shortcut: переключает VPN-конфигурацию Happ (Set VPN → Toggle) и показывает статус.
-Конфигурацию ищем через «Найти VPN» по имени, содержащему «Happ»; если не нашли — выбор из списка."""
-import plistlib, subprocess, uuid, sys
-from pathlib import Path
-
-OUT = Path(__file__).resolve().parent.parent / "Shortcuts"
-U = lambda: str(uuid.uuid4()).upper()
-def act(i, p): return {"WFWorkflowActionIdentifier": i, "WFWorkflowActionParameters": p}
-def att(u, name): return {"Value": {"OutputUUID": u, "Type": "ActionOutput", "OutputName": name},
-                          "WFSerializationType": "WFTextTokenAttachment"}
-def tok(u, name, pre="", post=""):
-    return {"Value": {"string": pre + "￼" + post, "attachmentsByRange": {"{%d, 1}" % len(pre): {
-        "OutputUUID": u, "Type": "ActionOutput", "OutputName": name}}}, "WFSerializationType": "WFTextTokenString"}
-def text(s): return {"Value": {"string": s, "attachmentsByRange": {}}, "WFSerializationType": "WFTextTokenString"}
-
-find, cnt, allv, pick, cur = U(), U(), U(), U(), U()
-g1, g2 = U(), U()
-filt = {"Value": {"WFActionParameterFilterPrefix": 1, "WFContentPredicateBoundedDate": False,
-                  "WFActionParameterFilterTemplates": [{"Bounded": True, "Operator": 99, "Property": "Name",
-                                                        "Removable": True, "Values": {"String": "Happ", "Unit": 4}}]},
-        "WFSerializationType": "WFContentPredicateTableTemplate"}
-A = [
-    act("is.workflow.actions.filter.vpns", {"UUID": find, "WFContentItemFilter": filt,
-                                            "WFContentItemInputParameter": "Library",
-                                            "WFContentItemLimitEnabled": True, "WFContentItemLimitNumber": 1}),
-    act("is.workflow.actions.count", {"UUID": cnt, "Input": att(find, "VPNs")}),
-    act("is.workflow.actions.conditional", {"GroupingIdentifier": g1, "WFControlFlowMode": 0, "WFCondition": 2,
-                                            "WFNumberValue": "0", "WFInput": {"Type": "Variable", "Variable": att(cnt, "Count")}}),
-    act("is.workflow.actions.vpn.set", {"WFVPNOperation": "Toggle", "WFVPN": att(find, "VPNs")}),
-    act("is.workflow.actions.conditional", {"GroupingIdentifier": g1, "WFControlFlowMode": 1}),
-    act("is.workflow.actions.filter.vpns", {"UUID": allv, "WFContentItemInputParameter": "Library"}),
-    act("is.workflow.actions.choosefromlist", {"UUID": pick, "WFInput": att(allv, "VPNs"),
-                                               "WFChooseFromListActionPrompt": "Какой VPN переключить?"}),
-    act("is.workflow.actions.vpn.set", {"WFVPNOperation": "Toggle", "WFVPN": att(pick, "Chosen Item")}),
-    act("is.workflow.actions.conditional", {"GroupingIdentifier": g1, "WFControlFlowMode": 2}),
-    act("is.workflow.actions.delay", {"WFDelayTime": 1.5}),
-    act("is.workflow.actions.vpn.get", {"UUID": cur}),
-    act("is.workflow.actions.conditional", {"GroupingIdentifier": g2, "WFControlFlowMode": 0, "WFCondition": 100,
-                                            "WFInput": {"Type": "Variable", "Variable": att(cur, "Current VPN")}}),
-    act("is.workflow.actions.notification", {"WFNotificationActionTitle": "VPN включён",
-                                             "WFNotificationActionBody": tok(cur, "Current VPN"),
-                                             "WFNotificationActionSound": False}),
-    act("is.workflow.actions.conditional", {"GroupingIdentifier": g2, "WFControlFlowMode": 1}),
-    act("is.workflow.actions.notification", {"WFNotificationActionTitle": "VPN выключен",
-                                             "WFNotificationActionBody": text("Китайские приложения работают напрямую"),
-                                             "WFNotificationActionSound": False}),
-    act("is.workflow.actions.conditional", {"GroupingIdentifier": g2, "WFControlFlowMode": 2}),
-]
-wf = {"WFWorkflowClientVersion": "2607.0.2", "WFWorkflowMinimumClientVersion": 900,
-      "WFWorkflowMinimumClientVersionString": "900",
-      "WFWorkflowIcon": {"WFWorkflowIconStartColor": 463140863, "WFWorkflowIconGlyphNumber": 59511},
-      "WFWorkflowInputContentItemClasses": [], "WFWorkflowTypes": [], "WFWorkflowImportQuestions": [],
-      "WFWorkflowActions": A}
-raw, signed = OUT / "QA VPN.unsigned.shortcut", OUT / "QA VPN.shortcut"
-plistlib.dump(wf, raw.open("wb"), fmt=plistlib.FMT_BINARY)
-r = subprocess.run(["shortcuts", "sign", "--mode", "anyone", "--input", str(raw), "--output", str(signed)],
-                   capture_output=True, text=True)
-raw.unlink()
-if r.returncode: sys.exit(r.stderr)
-print("OK", signed)
+"""Сборка кнопки QA VPN и отдельных автоматизаций Happ для Alipay."""
+import argparse
+from make_clock_shortcuts import U, act, ref, tokentext, condition, workflow, build
 
 
-# «VPN выкл» / «VPN вкл» — для автоматизаций «Alipay открыт / закрыт»: без меню и уведомлений.
-def quiet(op, fname):
-    f2, c2, a2 = U(), U(), U()
-    g = U()
-    acts = [
-        act("is.workflow.actions.filter.vpns", {"UUID": f2, "WFContentItemFilter": filt,
-            "WFContentItemInputParameter": "Library", "WFContentItemLimitEnabled": True, "WFContentItemLimitNumber": 1}),
-        act("is.workflow.actions.count", {"UUID": c2, "Input": att(f2, "VPNs")}),
-        act("is.workflow.actions.conditional", {"GroupingIdentifier": g, "WFControlFlowMode": 0, "WFCondition": 2,
-            "WFNumberValue": "0", "WFInput": {"Type": "Variable", "Variable": att(c2, "Count")}}),
-        act("is.workflow.actions.vpn.set", {"WFVPNOperation": op, "WFVPN": att(f2, "VPNs")}),
-        act("is.workflow.actions.conditional", {"GroupingIdentifier": g, "WFControlFlowMode": 1}),
-        act("is.workflow.actions.filter.vpns", {"UUID": a2, "WFContentItemInputParameter": "Library",
-            "WFContentItemLimitEnabled": True, "WFContentItemLimitNumber": 1}),
-        act("is.workflow.actions.vpn.set", {"WFVPNOperation": op, "WFVPN": att(a2, "VPNs")}),
-        act("is.workflow.actions.conditional", {"GroupingIdentifier": g, "WFControlFlowMode": 2}),
+def find_vpn(uid, names=(), first=False):
+    params = {"UUID": uid, "WFContentItemInputParameter": "Library"}
+    if names:
+        params["WFContentItemFilter"] = {
+            "WFSerializationType": "WFContentPredicateTableTemplate",
+            "Value": {
+                "WFActionParameterFilterPrefix": 0,  # Любое из имён
+                "WFContentPredicateBoundedDate": False,
+                "WFActionParameterFilterTemplates": [
+                    {"Operator": 99, "Property": "Name", "Removable": True, "Values": {"String": name}}
+                    for name in names
+                ],
+            },
+        }
+    if first:
+        params.update(WFContentItemLimitEnabled=True, WFContentItemLimitNumber=1)
+    return act("is.workflow.actions.filter.vpns", params)
+
+
+def select_one(uid, selected):
+    return [
+        act("is.workflow.actions.choosefromlist", {
+            "UUID": selected, "WFInput": ref(uid, "Found VPNs"),
+            "WFChooseFromListActionPrompt": "Какой VPN переключить?", "WFChooseFromListActionSelectMultiple": False}),
+        toggle(selected, "Chosen Item")
     ]
-    w = dict(wf, WFWorkflowActions=acts)
-    raw, out = OUT / (fname + ".unsigned.shortcut"), OUT / (fname + ".shortcut")
-    plistlib.dump(w, raw.open("wb"), fmt=plistlib.FMT_BINARY)
-    r = subprocess.run(["shortcuts", "sign", "--mode", "anyone", "--input", str(raw), "--output", str(out)],
-                       capture_output=True, text=True)
-    raw.unlink()
-    if r.returncode: sys.exit(r.stderr)
-    print("OK", out)
 
-quiet("Disconnect", "VPN выкл")
-quiet("Connect", "VPN вкл")
+
+def toggle(uid, name):
+    return act("is.workflow.actions.vpn.set", {"WFVPNOperation": "Toggle", "WFVPN": ref(uid, name)})
+
+
+def vpn_workflow():
+    found, count, all_vpns, current = U(), U(), U(), U()
+    single, many, connected = U(), U(), U()
+    actions = [
+        find_vpn(found, ["Happ", "Soda"]),
+        act("is.workflow.actions.count", {"UUID": count, "Input": ref(found, "Found VPNs")}),
+        condition(single, 0, ref(count, "Count"), WFCondition=4, WFNumberValue=1),
+        toggle(found, "Found VPNs"),
+        condition(single, 1),
+        condition(many, 0, ref(count, "Count"), WFCondition=2, WFNumberValue=1),
+        *select_one(found, U()),
+        condition(many, 1),
+        find_vpn(all_vpns),
+        *select_one(all_vpns, U()),
+        condition(many, 2),
+        condition(single, 2),
+        act("is.workflow.actions.delay", {"WFDelayTime": 1.5}),
+        act("is.workflow.actions.vpn.get", {"UUID": current}),
+        condition(connected, 0, ref(current, "Current VPN"), WFCondition=100),
+        act("is.workflow.actions.notification", {
+            "WFNotificationActionTitle": "VPN включён", "WFNotificationActionSound": False,
+            "WFNotificationActionBody": tokentext(current, "Current VPN")}),
+        condition(connected, 1),
+        act("is.workflow.actions.notification", {
+            "WFNotificationActionTitle": "VPN не подключён", "WFNotificationActionSound": False}),
+        condition(connected, 2)
+    ]
+    return workflow(actions, 59511, 463140863)
+
+
+# В автоматизациях Alipay не меняем выбор провайдера и не открываем меню.
+def quiet(operation):
+    found, count, fallback, group = U(), U(), U(), U()
+    def apply(uid):
+        return act("is.workflow.actions.vpn.set", {"WFVPNOperation": operation, "WFVPN": ref(uid, "Found VPNs")})
+    return workflow([
+        find_vpn(found, ["Happ"], first=True),
+        act("is.workflow.actions.count", {"UUID": count, "Input": ref(found, "Found VPNs")}),
+        condition(group, 0, ref(count, "Count"), WFCondition=2, WFNumberValue=0),
+        apply(found),
+        condition(group, 1),
+        find_vpn(fallback, first=True),
+        apply(fallback),
+        condition(group, 2)
+    ], 59511, 463140863)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--only", choices=["button", "automation"])
+    args = parser.parse_args()
+    if args.only != "automation":
+        build("QA VPN", vpn_workflow())
+    if args.only != "button":
+        build("VPN выкл", quiet("Disconnect"))
+        build("VPN вкл", quiet("Connect"))
