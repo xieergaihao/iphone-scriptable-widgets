@@ -1,4 +1,4 @@
-// QuickActions Fixed v5
+// QuickActions Fixed v5.1
 // Medium: широкие кнопки, 3 колонки × 2 ряда.
 // Без заголовка. Все существующие команды сохранены.
 
@@ -64,8 +64,24 @@ const ACTIONS = [
     "https://joom-team.slack.com/archives/D07BHUN4B0U"]
 ];
 
+// Включается в Updater на этом устройстве после установки QA Menu.
+// У прежних установок и при ошибке чтения остаются прямые ссылки на команды.
+const MENU_INPUTS = { "QA Alarm": "alarm", "QA VPN": "vpn", "QA Timer": "timer", "QA Home": "home" };
+function useDesktopMenu() {
+  try {
+    const local = FileManager.local();
+    const path = local.joinPath(local.documentsDirectory(), "qa-desktop-menu.txt");
+    return local.fileExists(path) && local.readString(path) === "1";
+  } catch (_) {
+    return false;
+  }
+}
+const desktopMenu = useDesktopMenu();
+
 function actionURL(shortcut, direct) {
   if (direct && direct.trim()) return direct.trim();
+  if (desktopMenu && MENU_INPUTS[shortcut])
+    return "shortcuts://run-shortcut?name=QA%20Menu&input=text&text=" + MENU_INPUTS[shortcut];
   return "shortcuts://run-shortcut?name=" +
     encodeURIComponent(shortcut);
 }

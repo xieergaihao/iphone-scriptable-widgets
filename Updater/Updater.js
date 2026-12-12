@@ -1,4 +1,4 @@
-// Updater v5.3: ставит свежие скрипты из GitHub.
+// Updater v5.4: ставит свежие скрипты из GitHub.
 // Находит скрипт по содержимому, а не только по имени:
 // если QuickActions у тебя лежит как «Untitled Script», обновит его.
 // Историю расходов не трогает.
@@ -131,6 +131,30 @@ if (!failed && REF !== "main") {
 
 const text = report.join("\n");
 
+function downloadShortcut(name) {
+  Safari.open(RAW + "Shortcuts/" + encodeURIComponent(name) + ".shortcut");
+}
+
+async function desktopMenuSettings() {
+  const local = FileManager.local();
+  const path = local.joinPath(local.documentsDirectory(), "qa-desktop-menu.txt");
+  const menu = new Alert();
+  menu.title = "Меню на рабочем столе";
+  const enabled = local.fileExists(path) && local.readString(path) === "1";
+  menu.message = (enabled ? "Включено." : "Выключено.") +
+    " Сначала добавь QA Menu в «Команды». Только после установки включи эту настройку для будильника, VPN, таймера и кнопки «Домой». Изменения появятся при обновлении виджета.";
+  menu.addAction("Скачать QA Menu");
+  menu.addAction("Включить");
+  menu.addAction("Выключить");
+  menu.addCancelAction("Отмена");
+  const choice = await menu.presentSheet();
+  if (choice === 0) downloadShortcut("QA Menu");
+  if (choice === 1 || choice === 2) {
+    const next = choice === 1 ? "1" : "0";
+    if ((choice === 1) !== enabled) local.writeString(path, next);
+  }
+}
+
 if (config.runsInApp) {
   const a = new Alert();
   a.title = "Обновление";
@@ -139,11 +163,13 @@ if (config.runsInApp) {
     "\n\nКоманды добавляются отдельно. При обновлении выбери «Заменить».";
   const names = ["QA Alarm", "QA VPN", "Перевод экрана", "Ответ голосом"];
   names.forEach(name => a.addAction("Скачать " + name));
+  a.addAction("Меню на рабочем столе");
   a.addCancelAction("Готово");
   const choice = await a.presentSheet();
   if (choice >= 0 && choice < names.length) {
-    const name = names[choice];
-    Safari.open(RAW + "Shortcuts/" + encodeURIComponent(name) + ".shortcut");
+    downloadShortcut(names[choice]);
+  } else if (choice === names.length) {
+    await desktopMenuSettings();
   }
 } else {
   Script.setShortcutOutput(text);

@@ -13,10 +13,13 @@ const oldCN = header + cn + '\n// previous';
 const oldRegular = regular + '\n// previous';
 const sha = '1'.repeat(40);
 
-async function update(initial = {}, failure, choice) {
+async function update(initial = {}, failure, choice, setting) {
   const files = { 'Updater.js': updater, ...initial };
   const writes = [];
   const state = { 'updater-state.json': '{"sha":"previous"}' };
+  const pref = 'qa-desktop-menu.txt';
+  if (setting !== undefined) state[pref] = setting;
+  const answers = Array.isArray(choice) ? [...choice] : [choice];
   const cloud = {
     listContents: () => Object.keys(files),
     joinPath: (_, name) => name,
@@ -31,6 +34,8 @@ async function update(initial = {}, failure, choice) {
   };
   const local = {
     documentsDirectory: () => '/local',
+    fileExists: name => Object.hasOwn(state, name),
+    readString: name => state[name],
     joinPath: (_, name) => name,
     writeString(name, value) { state[name] = value; }
   };
@@ -47,11 +52,11 @@ async function update(initial = {}, failure, choice) {
   await vm.runInNewContext('(async()=>{\n' + updater + '\n})()', {
     FileManager: { iCloud: () => cloud, local: () => local },
     module: { filename: 'Updater.js' }, Request, config: { runsInApp: choice !== undefined },
-    Alert: class { addAction() {} addCancelAction() {} async presentSheet() { return choice; } },
+    Alert: class { addAction() {} addCancelAction() {} async presentSheet() { return answers.shift(); } },
     Safari: { open(value) { url = value; } },
     Script: { setShortcutOutput(value) { report = value; }, complete() {} }
   });
-  return { files, writes, report, url, installed: JSON.parse(state['updater-state.json']).sha };
+  return { files, writes, report, url, setting: state[pref], installed: JSON.parse(state['updater-state.json']).sha };
 }
 
 (async () => {
@@ -60,6 +65,16 @@ async function update(initial = {}, failure, choice) {
     assert.equal(decodeURIComponent(result.url), 'https://raw.githubusercontent.com/xieergaihao/iphone-scriptable-widgets/'+sha+'/Shortcuts/'+name+'.shortcut');
   }
   assert.equal((await update({},undefined,-1)).url, undefined);
+  const download = await update({}, undefined, [4, 0]);
+  assert.equal(decodeURIComponent(download.url), 'https://raw.githubusercontent.com/xieergaihao/iphone-scriptable-widgets/'+sha+'/Shortcuts/QA Menu.shortcut');
+  assert.equal(download.setting, undefined);
+  for (const [choice, before, after] of [[1,undefined,'1'],[2,'1','0'],[-1,'1','1'],[-1,undefined,undefined]]) {
+    const result = await update({}, undefined, [4, choice], before);
+    assert.equal(result.setting, after);
+    assert.equal(result.url, undefined);
+    assert.equal(result.installed, sha);
+    assert(!Object.hasOwn(result.files, 'qa-desktop-menu.txt'));
+  }
   const first = await update();
   assert.equal(first.files['SpendWidget.js'], regular);
   assert(!('SpendWidget-CN.js' in first.files));
