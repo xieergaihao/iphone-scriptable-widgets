@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Тройное касание. Перевод текущего экрана на русский для чтения в Quick Look."""
 from make_clock_shortcuts import U, act, build, condition, ref, text, tokentext, workflow
+from screen_assistant import assistant_actions
 
 
 NAME = "Перевод экрана"
@@ -57,7 +58,7 @@ def screen_workflow():
                    WFReplaceTextReplace=replacement, WFReplaceTextCaseSensitive=True,
                    WFReplaceTextRegularExpression=regex)
 
-    # Не обращаемся ни к медиатеке, ни к буферу обмена. Для старого и нового
+    # Не обращаемся к медиатеке. Буфер меняется только в меню ответов. Для старого и нового
     # варианта Extract Text from Image задаём один и тот же снимок.
     shot = add("takescreenshot", WFTakeScreenshotIgnoreContextualAssistanceLayers=True)
     # При видеоповторе iOS вернула два PNG. Первый — чёрный экран
@@ -82,6 +83,7 @@ def screen_workflow():
     guard(letters, "Matches", empty)
     # Сохраняем контекст между репликами. В iOS вложенный If в Repeat
     # иногда возвращает пустую коллекцию, даже если распознавание успешно.
+    source = ref(current, label)
     translated = add("text.translate", WFInputText=tokentext(current, label),
                      WFSelectedFromLanguage="Detect Language", WFSelectedLanguage="ru_RU")
     guard(translated, "Translated Text", "Перевод пуст. Проверь доступность языков в приложении «Перевод».")
@@ -94,6 +96,7 @@ def screen_workflow():
     page = add("gettext", WFTextActionText=wrap(ref(body, "Updated Text"), HTML_START, HTML_END))
     rich = add("getrichtextfromhtml", WFHTML=ref(page, "Text"))
     add("previewdocument", WFInput=ref(rich, "Rich Text from HTML"), WFQuickLookActionFullScreen=True)
+    actions.extend(assistant_actions(source, ref(translated, "Translated Text")))
     return workflow(actions, 59772, 463140863)
 
 
