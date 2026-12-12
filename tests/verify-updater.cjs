@@ -8,12 +8,14 @@ const read = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
 const updater = read('Updater/Updater.js');
 const regular = read('SpendWidget/SpendWidget.js');
 const cn = read('SpendWidget/SpendWidget-CN.js');
-const oldCN = '// Variables used by Scriptable.\n' + cn + '\n// previous';
+const header = '// Variables used by Scriptable.\n// These must be at the very top of the file. Do not edit.\n// icon-color: blue; icon-glyph: magic;\n';
+const oldCN = header + cn + '\n// previous';
 const oldRegular = regular + '\n// previous';
 const sha = '1'.repeat(40);
 
 async function update(initial = {}, failure) {
   const files = { 'Updater.js': updater, ...initial };
+  const writes = [];
   const state = { 'updater-state.json': '{"sha":"previous"}' };
   const cloud = {
     listContents: () => Object.keys(files),
@@ -25,7 +27,7 @@ async function update(initial = {}, failure) {
       if (name === failure) throw new Error('read failed');
       return files[name];
     },
-    writeString(name, code) { files[name] = code; }
+    writeString(name, code) { writes.push(name); files[name] = code; }
   };
   const local = {
     documentsDirectory: () => '/local',
@@ -47,7 +49,7 @@ async function update(initial = {}, failure) {
     module: { filename: 'Updater.js' }, Request, config: {},
     Script: { setShortcutOutput(value) { report = value; }, complete() {} }
   });
-  return { files, report, installed: JSON.parse(state['updater-state.json']).sha };
+  return { files, writes, report, installed: JSON.parse(state['updater-state.json']).sha };
 }
 
 (async () => {
@@ -58,24 +60,55 @@ async function update(initial = {}, failure) {
 
   for (const name of ['SpendWidget.js', 'SpendWidget-CN.js', 'Расходы.js']) {
     const result = await update({ [name]: oldCN });
-    assert.equal(result.files[name], cn);
+    assert.equal(result.files[name], header + cn);
     assert.equal(result.files[name + '.bak'], oldCN);
     if (name !== 'SpendWidget.js') assert(!('SpendWidget.js' in result.files));
     assert.equal(result.installed, sha, result.report);
   }
 
-  const header = '// Variables used by Scriptable.\n// These must be at the very top of the file. Do not edit.\n// icon-color: blue; icon-glyph: magic;\n';
   const aliases = await update({ 'Быстрые.js': header + read('QuickActions/QuickActions.js'),
     'Тело.js': header + read('Body/Тело.js'), 'Updater.js': header + updater });
   assert(!aliases.files['QuickActions.js']);
-  assert(aliases.files['Быстрые.js.bak'].startsWith(header));
+  assert(!aliases.files['Быстрые.js.bak']);
+  assert.match(aliases.report, /^= Быстрые$/m);
   assert.equal(aliases.installed,sha,aliases.report);
 
   const both = await update({ 'HK.js': oldRegular, 'CN.js': oldCN });
   assert.equal(both.files['HK.js'], regular);
-  assert.equal(both.files['CN.js'], cn);
+  assert.equal(both.files['CN.js'], header + cn);
   assert(!('SpendWidget.js' in both.files));
   assert.equal(both.installed, sha, both.report);
+
+  // Настройки, стиль перевода строк и пустые строки в конце не меняют код.
+  const sample = { ...first.files, 'Calendar.js': first.files['MyDay.js'], 'CN.js': cn };
+  const phone = {};
+  for (const [name, code] of Object.entries(sample)) {
+    phone[name] = (header + '\n' + code + '\n\n').replace(/\n/g, '\r\n');
+    phone[name + '.bak'] = 'old backup of ' + name;
+  }
+  phone['Updater.js'] = header + updater.trimEnd();
+  const unchanged = await update(phone);
+  assert.deepEqual(unchanged.writes, []);
+  assert.deepEqual(unchanged.files, phone);
+  assert.equal(unchanged.report.split('\n').length, Object.keys(sample).length);
+  assert(unchanged.report.split('\n').every(line => line.startsWith('= ')));
+  assert.equal(unchanged.installed, sha);
+
+  // Обновление переименованного MyDay с собственным значком.
+  const custom = header.replace('blue', 'deep-green').replace('magic', 'calendar');
+  const previous = custom + sample['Calendar.js'].replace('// MyDay v23', '// MyDay v4') + '\n// old';
+  const upgraded = await update({ ...phone, 'Calendar.js': previous });
+  assert.deepEqual(upgraded.writes, ['Calendar.js.bak', 'Calendar.js']);
+  assert.equal(upgraded.files['Calendar.js.bak'], previous);
+  assert.equal(upgraded.files['Calendar.js'], custom + sample['Calendar.js']);
+  const again = await update(upgraded.files);
+  assert.deepEqual(again.writes, []);
+  assert.equal(again.files['Calendar.js.bak'], previous);
+
+  const unrelated = header + '// MyDay v2 personal calendar\nconst WORK_CALENDAR_NAME = "";';
+  const safe = await update({ ...phone, 'Calendar.js': unrelated });
+  assert.deepEqual(safe.writes, []);
+  assert.equal(safe.files['Calendar.js'], unrelated);
 
   for (const [initial, failure] of [
     [{ 'SpendWidget.js': null }],
@@ -92,5 +125,5 @@ async function update(initial = {}, failure) {
     for (const name of Object.keys(initial)) assert.equal(files[name], initial[name]);
     if ('SpendWidget-CN.js' in initial) assert(!('SpendWidget.js' in files));
   }
-  console.log('Updater checks passed: fresh install, CN, aliases, backups, unreadable files and partial updates.');
+  console.log('Updater checks passed: fresh install, CN, aliases, metadata, repeated runs, backups, unreadable files and partial updates.');
 })().catch(e => { console.error(e); process.exitCode = 1; });
