@@ -1,7 +1,7 @@
 // SpendWidget CN — версия для расходов в Китае: юани, только Alipay.
 // Итоги в CNY, уведомления Alipay считаются расходом, WeChat Pay игнорируется.
 // Возвраты («退款提醒») попадают на проверку, расходом не считаются.
-const VERSION = "1.14";
+const VERSION = "1.14.1";
 const FOLDER = "SpendWidget-data-v1";
 const MAX_TEXT = 8192;
 const DUPLICATE_WINDOW_MS = 120000;
@@ -1780,6 +1780,24 @@ async function choose(title, body, actions) {
 
 // ===== MANUAL ENTRY =====
 
+async function saveJournalEdit(e, patch) {
+  if (e.status === "expense") {
+    const audit = auditHistory(true);
+    if (audit.errors) {
+      await message("Правка не сохранена", "Есть ошибки чтения. Не удалось проверить связанные возвраты.");
+      return false;
+    }
+    const linked = audit.records.find(x => x.status === "refund" && x.matchedExpense === e.id);
+    if (linked) {
+      await message("Покупка связана с возвратом",
+        "Сначала исключи возврат от " + linked.day + " в журнале. Иначе он продолжит уменьшать расходы.");
+      return false;
+    }
+  }
+  saveOverride(e, patch);
+  return true;
+}
+
 async function manualEntry(original = null) {
   const kind = await choose(
     "Тип операции",
@@ -1885,7 +1903,7 @@ async function manualEntry(original = null) {
   };
 
   if (original) {
-    saveOverride(original, patch);
+    if (!await saveJournalEdit(original, patch)) return;
   } else {
     const now = new Date();
 
@@ -1958,7 +1976,7 @@ async function eventDetails(e) {
     );
 
     if (ok === 0)
-      saveOverride(e, {
+      await saveJournalEdit(e, {
         status: "ignored",
         reason: "Исключено вручную",
         confirmed: true

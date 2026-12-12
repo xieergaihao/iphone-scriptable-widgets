@@ -590,3 +590,20 @@ test('Same Mox credit ID with conflicting amounts cannot be applied twice', () =
   assert.equal(ctx.creditPlan(ctx.cleanupPlan()).matched.length,0);
   assert.equal(ctx.creditPlan(ctx.cleanupPlan()).unmatched.length,2);
 });
+
+test('Cross-month linked refund protects the purchase from a manual edit or exclusion', async () => {
+  const {ctx,pay}=setup();
+  ctx.message=async()=>{};
+  const purchase=pay('2026-12-30T10:00:00','HKD 30');
+  const raw='You got HKD30 refund from Test Cafe.';
+  const e=ctx.createEvent({source:'Mox',raw},new Date(day+'T10:00:00'));
+  ctx.saveEvent(e);
+  ctx.applyCredits(ctx.creditPlan(ctx.cleanupPlan()).matched,true);
+  assert.equal(await ctx.saveJournalEdit(purchase,{status:'ignored'}),false);
+  assert.equal(await ctx.saveJournalEdit(purchase,{amountMinor:5000}),false);
+  assert.equal(ctx.weekTotals(day,null).cur,0);
+  const refund=ctx.loadMonth(day).events.find(x=>x.id===e.id);
+  assert.equal(await ctx.saveJournalEdit(refund,{status:'ignored'}),true);
+  assert.equal(await ctx.saveJournalEdit(purchase,{status:'ignored'}),true);
+  assert.equal(ctx.weekTotals(day,null).cur,0);
+});
