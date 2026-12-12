@@ -1,4 +1,4 @@
-const VERSION = "1.12";
+const VERSION = "1.12.1";
 const FOLDER = "SpendWidget-data-v1";
 const MAX_TEXT = 8192;
 const DUPLICATE_WINDOW_MS = 120000;
@@ -485,9 +485,13 @@ function loadMonth(day) {
 
         // Старые файлы не переписываем. В журнале и новом экспорте скрываем
         // и те коды, которые прежняя версия считала обычным сообщением банка.
-        if (hasSecurityCode(e.raw)) e.raw = "[Код подтверждения скрыт]";
-        if (e.status === "review" && !e.confirmed && !e.amountMinor && e.raw.length < MAX_TEXT) {
-          const noise = serviceNotice(e.source, normalize(e.raw));
+        const securityCode = hasSecurityCode(e.raw);
+        if (securityCode) e.raw = "[Код подтверждения скрыт]";
+        if (e.origin === "notification" && e.status === "review" &&
+            !e.confirmed && !e.amountMinor && e.raw.length < MAX_TEXT) {
+          const raw = normalize(e.raw);
+          const noise = securityCode ? "Код подтверждения" :
+            isEmptyNotice(raw) ? "Нет текста покупки" : serviceNotice(e.source, raw);
           if (noise || declinedPayment(e.raw)) {
             e.status = "ignored";
             e.reason = noise || "Платёж отклонён";
@@ -881,6 +885,12 @@ function hasSecurityCode(raw) {
   return /\b(otp|one[- ]time (?:password|passcode|code)|verification code|security code|login code|sign[- ]?in code)\b|验证码|驗證碼|код подтверждения|одноразовый (?:код|пароль)/i.test(raw);
 }
 
+function isEmptyNotice(raw) {
+  return !raw ||
+      /^(?:new notification|notification|уведомление|новое уведомление|\[object object\]|\{\}|\[\]|ok)$/i
+        .test(raw);
+}
+
 function parseNotification(input) {
   const raw = normalize(input.raw);
 
@@ -896,9 +906,7 @@ function parseNotification(input) {
   if (input.tooLong)
     return review("Слишком длинное уведомление");
 
-  if (!raw ||
-      /^(?:new notification|notification|уведомление|новое уведомление|\[object object\]|\{\}|\[\]|ok)$/i
-        .test(raw))
+  if (isEmptyNotice(raw))
     return { status: "ignored", reason: "Нет текста покупки", emptyNotice: true };
 
   // Служебные уведомления банка без денег: вход в аккаунт, безопасность, пароль

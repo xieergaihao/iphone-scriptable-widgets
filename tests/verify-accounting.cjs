@@ -330,6 +330,27 @@ test('Historical OTP redaction, service notices and malformed Wallet amounts', (
   assert.equal(ctx.auditHistory().anomalies.length,1);
 });
 
+test('Empty legacy notices and OTP leave the queue without changing data or hiding payments', () => {
+  const {ctx, fm} = setup();
+  const messages = ['Notification', '[object Object]', 'Новое уведомление', 'Your sign-in code is 1234',
+    'OK', 'Payment HKD 12.50 pending', 'Notification: your refund', 'Notification', 'Notification'];
+  const events = messages.map((raw, i) => {
+    const e = ctx.createEvent({source:'Mox',raw:'Unknown'}, new Date(day+'T11:0'+i+':00'));
+    Object.assign(e, {raw, status:'review', confirmed:i === 7, amountMinor:i === 8 ? 1200 : null});
+    if (i === 8) e.currency = 'HKD';
+    ctx.saveEvent(e);
+    return e;
+  });
+  const contents = e => fm.readString(ctx.dayDirectory(day)+'/'+e.id+'.event.json');
+  const before = events.map(contents);
+  const data = ctx.loadMonth(day);
+  assert.equal(data.errors.length,0);
+  assert.equal(data.events.length,events.length);
+  assert.deepEqual(Array.from(ctx.reviewQueue(day), e => e.id).sort(), events.slice(5).map(e => e.id).sort());
+  assert(!JSON.stringify(data.events).includes('1234'));
+  assert.deepEqual(events.map(contents),before);
+});
+
 test('MTR and Train both represent a possible Octopus rail double charge', () => {
   const {ctx} = setup();
   const inputs = [{source:'Octopus', message:'HK$18.40 for Train'}, {card:'Octopus',merchant:'MTR',amount:'HK$18.40'}];
