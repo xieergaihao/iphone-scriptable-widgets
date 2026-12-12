@@ -13,7 +13,7 @@ const oldCN = header + cn + '\n// previous';
 const oldRegular = regular + '\n// previous';
 const sha = '1'.repeat(40);
 
-async function update(initial = {}, failure) {
+async function update(initial = {}, failure, choice) {
   const files = { 'Updater.js': updater, ...initial };
   const writes = [];
   const state = { 'updater-state.json': '{"sha":"previous"}' };
@@ -43,16 +43,23 @@ async function update(initial = {}, failure) {
       return read(file);
     }
   }
-  let report;
+  let report, url;
   await vm.runInNewContext('(async()=>{\n' + updater + '\n})()', {
     FileManager: { iCloud: () => cloud, local: () => local },
-    module: { filename: 'Updater.js' }, Request, config: {},
+    module: { filename: 'Updater.js' }, Request, config: { runsInApp: choice !== undefined },
+    Alert: class { addAction() {} addCancelAction() {} async presentSheet() { return choice; } },
+    Safari: { open(value) { url = value; } },
     Script: { setShortcutOutput(value) { report = value; }, complete() {} }
   });
-  return { files, writes, report, installed: JSON.parse(state['updater-state.json']).sha };
+  return { files, writes, report, url, installed: JSON.parse(state['updater-state.json']).sha };
 }
 
 (async () => {
+  for (const [i,name] of ['QA Alarm','QA VPN','Перевод экрана'].entries()) {
+    const result = await update({},undefined,i);
+    assert.equal(decodeURIComponent(result.url), 'https://raw.githubusercontent.com/xieergaihao/iphone-scriptable-widgets/'+sha+'/Shortcuts/'+name+'.shortcut');
+  }
+  assert.equal((await update({},undefined,-1)).url, undefined);
   const first = await update();
   assert.equal(first.files['SpendWidget.js'], regular);
   assert(!('SpendWidget-CN.js' in first.files));

@@ -1,4 +1,4 @@
-// Updater v5.1: ставит свежие скрипты из GitHub.
+// Updater v5.2: ставит свежие скрипты из GitHub.
 // Находит скрипт по содержимому, а не только по имени:
 // если QuickActions у тебя лежит как «Untitled Script», обновит его.
 // Историю расходов не трогает.
@@ -136,13 +136,13 @@ if (config.runsInApp) {
   a.title = "Обновление";
   a.message = text +
     "\n\n↑ обновлён · + установлен · = без изменений" +
-    "\n\nБудильник и VPN обновляются отдельно. Открой скачанный файл в «Командах» и выбери «Заменить».";
-  a.addAction("Скачать QA Alarm");
-  a.addAction("Скачать QA VPN");
+    "\n\nКоманды добавляются отдельно. При обновлении выбери «Заменить».";
+  const names = ["QA Alarm", "QA VPN", "Перевод экрана"];
+  names.forEach(name => a.addAction("Скачать " + name));
   a.addCancelAction("Готово");
   const choice = await a.presentSheet();
-  if (choice === 0 || choice === 1) {
-    const name = choice === 0 ? "QA Alarm" : "QA VPN";
+  if (choice >= 0 && choice < names.length) {
+    const name = names[choice];
     Safari.open(RAW + "Shortcuts/" + encodeURIComponent(name) + ".shortcut");
   }
 } else {
