@@ -1,4 +1,4 @@
-// Updater v5.2: ставит свежие скрипты из GitHub.
+// Updater v5.3: ставит свежие скрипты из GitHub.
 // Находит скрипт по содержимому, а не только по имени:
 // если QuickActions у тебя лежит как «Untitled Script», обновит его.
 // Историю расходов не трогает.
@@ -137,7 +137,7 @@ if (config.runsInApp) {
   a.message = text +
     "\n\n↑ обновлён · + установлен · = без изменений" +
     "\n\nКоманды добавляются отдельно. При обновлении выбери «Заменить».";
-  const names = ["QA Alarm", "QA VPN", "Перевод экрана"];
+  const names = ["QA Alarm", "QA VPN", "Перевод экрана", "Ответ голосом"];
   names.forEach(name => a.addAction("Скачать " + name));
   a.addCancelAction("Готово");
   const choice = await a.presentSheet();

@@ -55,7 +55,7 @@ async function update(initial = {}, failure, choice) {
 }
 
 (async () => {
-  for (const [i,name] of ['QA Alarm','QA VPN','Перевод экрана'].entries()) {
+  for (const [i,name] of ['QA Alarm','QA VPN','Перевод экрана','Ответ голосом'].entries()) {
     const result = await update({},undefined,i);
     assert.equal(decodeURIComponent(result.url), 'https://raw.githubusercontent.com/xieergaihao/iphone-scriptable-widgets/'+sha+'/Shortcuts/'+name+'.shortcut');
   }
