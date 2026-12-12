@@ -40,7 +40,7 @@ def vpn_workflow():
     found, count, all_vpns, current = U(), U(), U(), U()
     single, many, connected = U(), U(), U()
     actions = [
-        find_vpn(found, ["Happ", "Soda"]),
+        find_vpn(found, ["Happ", "Sota"]),
         act("is.workflow.actions.count", {"UUID": count, "Input": ref(found, "Found VPNs")}),
         condition(single, 0, ref(count, "Count"), WFCondition=4, WFNumberValue=1),
         toggle(found, "Found VPNs"),

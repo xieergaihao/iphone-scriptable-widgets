@@ -59,10 +59,13 @@ def simulate(workflow, names, choose=None):
 
 
 def check(wf):
-    both = ['Happ Plus','Soda VPN']
+    both = ['Happ Plus','Sota VPN']
+    filters = wf['WFWorkflowActions'][0]['WFWorkflowActionParameters']['WFContentItemFilter']['Value']
+    assert [row['Values']['String'] for row in filters['WFActionParameterFilterTemplates']] == ['Happ', 'Sota']
+    assert simulate(wf, ['Office','Sota VPN HK']) == ([], ['Sota VPN HK'])
     for name in both:
         assert simulate(wf, ['Office', name]) == ([], [name])
-    assert simulate(wf, both + ['Office'], 1) == (both, ['Soda VPN'])
+    assert simulate(wf, both + ['Office'], 1) == (both, ['Sota VPN'])
     assert simulate(wf, both, 0) == (both, ['Happ Plus'])
     assert simulate(wf, both) == (both, [])
     assert simulate(wf, ['Office']) == (['Office'], [])
