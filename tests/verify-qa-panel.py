@@ -24,8 +24,8 @@ def prepare(wf):
     steps = [(a["WFWorkflowActionIdentifier"].removeprefix(P), a["WFWorkflowActionParameters"]) for a in actions]
     assert [op for op, _ in steps[:4]] == ["gettext", SCRIPTABLE + "ParameterizedRunScriptIntent",
                                           "gettext", SCRIPTABLE + "RefreshAllWidgetsIntent"]
-    assert [i for i, (op, _) in enumerate(steps) if op == "returntohomescreen"] == [len(steps) - 1], \
-        "Home must occur exactly once as the final action, with no trailing Exit"
+    assert all(op != "returntohomescreen" for op, _ in steps)
+    assert steps[-1][0] == "conditional" and steps[-1][1]["WFControlFlowMode"] == 2
     # verify-alarm.py exercises the shared lookup. Compare its complete structure, then stub it.
     i = next(i for i, (op, _) in enumerate(steps) if op == "text.split")
     token = steps[i][1]["text"]
@@ -118,10 +118,6 @@ def simulate(steps, choice, answer=None, profiles=()):
             assert p["WFVPNOperation"] == "Toggle"
             name, = resolve(p["WFVPN"])
             trace.append("vpn/" + name)
-        elif op == "returntohomescreen":
-            assert not active, "Home must be outside all conditional branches"
-            trace.append("home")
-            return trace
         elif op == "showresult":
             trace.append(resolve(p["Text"]))
         elif op == "exit":
@@ -130,7 +126,8 @@ def simulate(steps, choice, answer=None, profiles=()):
             assert op in ("conditional", "nothing"), op
         if "UUID" in p:
             out[p["UUID"]] = result
-    raise AssertionError("Workflow did not stop")
+    assert not active, "Unclosed conditional branch"
+    return trace
 
 
 def check(wf):
@@ -145,14 +142,13 @@ def check(wf):
     for group, presets in groups.items():
         for value in presets + ["other"]:
             route = group + "/" + value
-            message, last = run("demo/" + route)
-            assert last == "home"
+            message, = run("demo/" + route)
             assert "Ничего не изменено" in message and (value if value != "other" else "ручной выбор") in message
             if value != "other":
-                assert run(route, profiles=profiles) == [route, "home"]
+                assert run(route, profiles=profiles) == [route]
     for when in ("00:07", "08:40", "23:59"):
-        assert run("alarm/other", when) == ["Time", "alarm/" + when, "home"]
-    assert run("timer/other", 17) == ["Number", "timer/17", "home"]
+        assert run("alarm/other", when) == ["Time", "alarm/" + when]
+    assert run("timer/other", 17) == ["Number", "timer/17"]
     assert run("alarm/other") == ["Time"] and run("timer/other") == ["Number"]
     for minutes in (0, -1):
         assert run("timer/other", minutes) == ["Number", "Укажи число минут больше нуля."]
@@ -160,13 +156,13 @@ def check(wf):
         for saved in ([], [name + " HK"], [name, name], ["Office"]):
             message, = run("vpn/" + name, profiles=saved)
             assert "однозначно" in message
-    assert run("vpn/other", 0, profiles) == ["list", "vpn/Office", "home"]
+    assert run("vpn/other", 0, profiles) == ["list", "vpn/Office"]
     assert run("vpn/other", profiles=["Office"]) == ["list"]
     assert "нет доступных" in run("vpn/other")[0]
     for invalid in ("", "expired", "timer/0", "timer/100", "alarm/08:41", "alarm/08:40\n", "vpn/Office"):
         message, = run(invalid, profiles=profiles)
         assert "устарел" in message
-    print("QA Panel passed: 23 live/demo routes, custom inputs, exact VPN matching, cancellation, unknowns and final Home.")
+    print("QA Panel passed: 23 live/demo routes, custom inputs, exact VPN matching, cancellation, unknowns and no forced Home.")
 
 
 check(panel_workflow())

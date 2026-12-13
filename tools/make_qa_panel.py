@@ -36,8 +36,8 @@ def panel_workflow():
             rows.append(act(P + "showresult", {"Text": text(message) if isinstance(message, str) else message}))
         rows.append(act(P + "exit", {}))
 
-    # A single if/otherwise chain. iOS can suspend Shortcuts on the way
-    # home, leaving a subsequent Stop action pending in the background.
+    # Finish at the last End If. Even a final Go Home left the shortcut
+    # running on the iPhone during testing.
     branches = []
 
     @contextmanager
@@ -129,7 +129,6 @@ def panel_workflow():
 
     stop("Выбор устарел или уже выполнен. Открой меню заново в виджете QuickActions.")
     rows.extend(condition(group, 2) for group in reversed(branches))
-    rows.append(act(P + "returntohomescreen", {}))
     wf = workflow(rows, 59511, 463140863)
     wf.update(WFWorkflowInputContentItemClasses=["WFStringContentItem"],
               WFWorkflowHasShortcutInputVariables=True)
