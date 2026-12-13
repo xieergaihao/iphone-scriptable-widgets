@@ -100,7 +100,7 @@ def alarm_actions():
     return actions + alarm_for_time(tokentext(selected, "Menu Result"))
 
 
-def alarm_for_time(selected_time, on_enabled=()):
+def alarm_for_time(selected_time, *, continue_after_alarm=False):
     """Общий поиск для меню Часов и для уже выбранного в виджете HH:mm."""
     split, hour, minute, found = U(), U(), U(), U()
     actions = [act("is.workflow.actions.text.split", {
@@ -124,17 +124,28 @@ def alarm_for_time(selected_time, on_enabled=()):
     # Иначе включаем только один. Переключение on/off и удаление не используем.
     loop, once, enabled, reuse = U(), U(), U(), U()
     candidate = "Найденный будильник"
+    active = "Уже включён"
+    skip = U()
+    # В панели после обработки будильника есть общий завершающий шаг.
+    # Запоминаем любой активный экземпляр, даже если за ним идут отключённые.
+    on_enabled = (act("is.workflow.actions.setvariable", {
+        "WFVariableName": active, "WFInput": variable("Repeat Item")})
+        if continue_after_alarm else act("is.workflow.actions.exit", {}))
     actions += [
         act("is.workflow.actions.repeat.each", {"GroupingIdentifier": loop, "WFControlFlowMode": 0,
                                                "WFInput": ref(found, "Alarms")}),
         condition(once, 0, variable("Repeat Item", "repeats"), WFCondition=4, WFNumberValue=0),
         condition(enabled, 0, variable("Repeat Item", "enabled"), WFCondition=4, WFNumberValue=1),
-        *on_enabled,
-        act("is.workflow.actions.exit", {}),
+        on_enabled,
         condition(enabled, 2),
         act("is.workflow.actions.setvariable", {"WFVariableName": candidate, "WFInput": variable("Repeat Item")}),
         condition(once, 2),
         act("is.workflow.actions.repeat.each", {"GroupingIdentifier": loop, "WFControlFlowMode": 2}),
+    ]
+    if continue_after_alarm:
+        actions += [condition(skip, 0, variable(active), WFCondition=100),
+                    act("is.workflow.actions.nothing", {}), condition(skip, 1)]
+    actions += [
         condition(reuse, 0, variable(candidate), WFCondition=100),
         clock_action("ToggleAlarm", alarm=variable(candidate), operation="turn", state=True, ShowWhenRun=False),
         condition(reuse, 1),
@@ -142,6 +153,8 @@ def alarm_for_time(selected_time, on_enabled=()):
                      name=text(LABEL), allowsSnooze=True, ShowWhenRun=False),
         condition(reuse, 2),
     ]
+    if continue_after_alarm:
+        actions.append(condition(skip, 2))
     return actions
 
 

@@ -36,10 +36,17 @@ def panel_workflow():
             rows.append(act(P + "showresult", {"Text": text(message) if isinstance(message, str) else message}))
         rows.append(act(P + "exit", {}))
 
-    def finish():
-        # No UI, nested workflow or further side effects after this transition.
-        rows.append(act(P + "returntohomescreen", {}))
-        stop()
+    # A single if/otherwise chain. iOS can suspend Shortcuts on the way
+    # home, leaving a subsequent Stop action pending in the background.
+    branches = []
+
+    @contextmanager
+    def route(subject, code=100, **comparison):
+        group = U()
+        branches.append(group)
+        rows.append(condition(group, 0, subject, WFCondition=code, **comparison))
+        yield
+        rows.append(condition(group, 1))
 
     def matches(pattern):
         return add("text.match", "Matches", text=tokens(choice), WFMatchTextPattern=pattern,
@@ -66,7 +73,7 @@ def panel_workflow():
     with when(choice, 4, WFConditionalActionString="ready"):
         stop("Связь с QuickActions есть. Для выбора открой виджет на домашнем экране.")
 
-    with when(matches(r"\Ademo/")):
+    with route(matches(r"\Ademo/")):
         label = choice
         for prefix, replacement in (("alarm", "Будильник · "), ("timer", "Таймер, мин · "), ("vpn", "VPN · ")):
             label = add("text.replace", "Updated Text", WFInput=tokens(label),
@@ -74,11 +81,10 @@ def panel_workflow():
         label = add("text.replace", "Updated Text", WFInput=tokens(label),
                     WFReplaceTextFind="other", WFReplaceTextReplace="ручной выбор")
         rows.append(act(P + "showresult", {"Text": tokens(label, "\nПроверка прошла. Ничего не изменено.")}))
-        finish()
 
     # Share the exact one-off alarm lookup, including the enabled/duplicate path.
     allowed = "|".join(re.escape(t) for t in ALARMS if t != "Другое…")
-    with when(matches(r"\Aalarm/(?:" + allowed + r"|other)\z")):
+    with route(matches(r"\Aalarm/(?:" + allowed + r"|other)\z")):
         group, selected = U(), U()
         rows.append(condition(group, 0, choice, WFCondition=4, WFConditionalActionString="alarm/other"))
         rows.extend(alarm_body("Другое…"))
@@ -88,39 +94,42 @@ def panel_workflow():
         end = condition(group, 2)
         end["WFWorkflowActionParameters"]["UUID"] = selected
         rows.append(end)
-        rows.extend(alarm_for_time(tokens(ref(selected, "If Result")),
-                                   on_enabled=[act(P + "returntohomescreen", {})]))
-        finish()
+        rows.extend(alarm_for_time(tokens(ref(selected, "If Result")), continue_after_alarm=True))
 
-    for minutes in ["5"] + [t.split()[0] for t in TIMERS if t != "Другое…"]:
-        with when(choice, 4, WFConditionalActionString="timer/" + minutes):
-            rows.append(timer(minutes))
-            finish()
-    with when(choice, 4, WFConditionalActionString="timer/other"):
+    presets = ["5"] + [t.split()[0] for t in TIMERS if t != "Другое…"]
+    with route(matches(r"\Atimer/(?:" + "|".join(presets) + r")\z")):
+        for minutes in presets:
+            with when(choice, 4, WFConditionalActionString="timer/" + minutes):
+                rows.append(timer(minutes))
+    with route(choice, 4, WFConditionalActionString="timer/other"):
         minutes = add("ask", "Provided Input", WFAskActionPrompt="Сколько минут?", WFInputType="Number")
-        with when(minutes, 2, WFNumberValue=0):
-            rows.append(timer(minutes))
-            finish()
+        positive = U()
+        rows.extend([condition(positive, 0, minutes, WFCondition=2, WFNumberValue=0),
+                     timer(minutes), condition(positive, 1)])
         stop("Укажи число минут больше нуля.")
+        rows.append(condition(positive, 2))
 
     for profile in PROFILES:
-        with when(choice, 4, WFConditionalActionString="vpn/" + profile):
+        with route(choice, 4, WFConditionalActionString="vpn/" + profile):
             found = U()
             # A provider substring could also select a different saved profile.
             rows.append(find_vpn(found, [profile], exact=True))
             need_one(found, f"Не удалось однозначно найти «{profile}». Открой VPN → Все.")
             rows.append(toggle(found, "Found VPNs"))
-            finish()
-    with when(choice, 4, WFConditionalActionString="vpn/other"):
+    with route(choice, 4, WFConditionalActionString="vpn/other"):
         found = U()
         rows.append(find_vpn(found))
         count = add("count", "Count", Input=ref(found, "Found VPNs"), WFCountType="Items")
-        with when(count, 2, WFNumberValue=0):
-            rows.extend(select_one(found, U()))
-            finish()
+        available = U()
+        rows.append(condition(available, 0, count, WFCondition=2, WFNumberValue=0))
+        rows.extend(select_one(found, U()))
+        rows.append(condition(available, 1))
         stop("На устройстве нет доступных профилей VPN.")
+        rows.append(condition(available, 2))
 
     stop("Выбор устарел или уже выполнен. Открой меню заново в виджете QuickActions.")
+    rows.extend(condition(group, 2) for group in reversed(branches))
+    rows.append(act(P + "returntohomescreen", {}))
     wf = workflow(rows, 59511, 463140863)
     wf.update(WFWorkflowInputContentItemClasses=["WFStringContentItem"],
               WFWorkflowHasShortcutInputVariables=True)

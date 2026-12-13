@@ -113,6 +113,8 @@ def simulate(actions, alarms, choice="08:40", custom=None):
                 pc = group[-1] + 1
         elif op == "setvariable":
             variables[p["WFVariableName"]] = resolve(p["WFInput"])
+        elif op == "nothing":
+            result = None
         elif op == "exit":
             break
         elif op == CLOCK + "ToggleAlarmIntent":
@@ -165,5 +167,13 @@ def check(workflow):
 if __name__ == "__main__":
     generator = runpy.run_path(str(ROOT / "tools" / "make_clock_shortcuts.py"))
     check(plistlib.loads(plistlib.dumps(generator["alarm_workflow"](), fmt=plistlib.FMT_BINARY)))
+    # The panel must also reach its final action when a matching alarm is already on.
+    panel = generator["alarm_workflow"]()
+    actions = panel["WFWorkflowActions"]
+    clock = next(i for i, a in enumerate(actions) if a["WFWorkflowActionIdentifier"].endswith(".text.split"))
+    selected = actions[clock]["WFWorkflowActionParameters"]["text"]
+    actions[clock:] = generator["alarm_for_time"](selected, continue_after_alarm=True)
+    assert all(not a["WFWorkflowActionIdentifier"].endswith(".exit") for a in actions)
+    check(panel)
     for decoded in sys.argv[1:]:
         check(plistlib.loads(Path(decoded).read_bytes()))

@@ -7,7 +7,7 @@ from datetime import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from make_clock_shortcuts import act, alarm_for_time
+from make_clock_shortcuts import alarm_for_time
 from make_qa_panel import P, SCRIPTABLE, panel_workflow
 
 
@@ -24,13 +24,12 @@ def prepare(wf):
     steps = [(a["WFWorkflowActionIdentifier"].removeprefix(P), a["WFWorkflowActionParameters"]) for a in actions]
     assert [op for op, _ in steps[:4]] == ["gettext", SCRIPTABLE + "ParameterizedRunScriptIntent",
                                           "gettext", SCRIPTABLE + "RefreshAllWidgetsIntent"]
-    for i, (op, _) in enumerate(steps):
-        if op == "returntohomescreen":
-            assert steps[i+1] == ("exit", {}), "The workflow must stop immediately after going Home"
+    assert [i for i, (op, _) in enumerate(steps) if op == "returntohomescreen"] == [len(steps) - 1], \
+        "Home must occur exactly once as the final action, with no trailing Exit"
     # verify-alarm.py exercises the shared lookup. Compare its complete structure, then stub it.
     i = next(i for i, (op, _) in enumerate(steps) if op == "text.split")
     token = steps[i][1]["text"]
-    clock = alarm_for_time(token, on_enabled=[act(P+"returntohomescreen", {})])
+    clock = alarm_for_time(token, continue_after_alarm=True)
     assert normalized(actions[i:i+len(clock)]) == normalized(clock)
     steps[i:i+len(clock)] = [("clock", {"time": token})]
     return steps
@@ -68,7 +67,8 @@ def simulate(steps, choice, answer=None, profiles=()):
                 prior, taken = active.pop()
                 assert prior == group and mode in (1, 2)
                 if mode == 1:
-                    active.append((group, not taken))
+                    # Otherwise must never reactivate a branch skipped by a parent.
+                    active.append((group, not taken and all(flag for _, flag in active)))
         if not all(flag for _, flag in active):
             continue
         if op == "gettext":
@@ -119,7 +119,9 @@ def simulate(steps, choice, answer=None, profiles=()):
             name, = resolve(p["WFVPN"])
             trace.append("vpn/" + name)
         elif op == "returntohomescreen":
+            assert not active, "Home must be outside all conditional branches"
             trace.append("home")
+            return trace
         elif op == "showresult":
             trace.append(resolve(p["Text"]))
         elif op == "exit":
