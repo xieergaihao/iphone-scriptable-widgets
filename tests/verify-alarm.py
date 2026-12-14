@@ -14,6 +14,12 @@ from pathlib import Path
 
 ROOT = Path(os.environ.get("WIDGETS_SRC", Path(__file__).resolve().parents[1]))
 CLOCK = "com.apple.mobiletimer-framework.MobileTimerIntents.MT"
+# Find Alarms is a query on an entity. Its workflow ID is not the App Intent ID.
+CLOCK_DESCRIPTORS = {
+    CLOCK + "GetAlarmsIntent": "AlarmEntity",
+    CLOCK + "ToggleAlarmIntent": "ToggleAlarmIntent",
+    CLOCK + "CreateAlarmIntent": "CreateAlarmIntent",
+}
 LABEL = "Будильник"
 CUSTOM = "Другое…"
 
@@ -27,7 +33,13 @@ def simulate(actions, alarms, choice="08:40", custom=None):
     """Resolve action outputs, control-flow groups and Clock changes in memory."""
     outputs, variables, changes, groups = {}, {}, [], {}
     steps = [(a["WFWorkflowActionIdentifier"], a["WFWorkflowActionParameters"]) for a in actions]
-    for i, (_, p) in enumerate(steps):
+    repeat_id = None
+    for i, (action, p) in enumerate(steps):
+        if action.startswith(CLOCK):
+            desc = p["AppIntentDescriptor"]
+            assert desc["BundleIdentifier"] == "com.apple.clock"
+            expected = CLOCK_DESCRIPTORS[action]
+            assert desc["AppIntentIdentifier"] == expected, (action, desc["AppIntentIdentifier"], expected)
         if "GroupingIdentifier" in p:
             groups.setdefault(p["GroupingIdentifier"], []).append(i)
 
@@ -42,9 +54,11 @@ def simulate(actions, alarms, choice="08:40", custom=None):
             return outputs[v["attachmentsByRange"]["{0, 1}"]["OutputUUID"]]
         assert token["WFSerializationType"] == "WFTextTokenAttachment"
         if v["Type"] == "ActionOutput":
-            return outputs[v["OutputUUID"]]
-        assert v["Type"] == "Variable"
-        obj = variables.get(v["VariableName"])
+            assert (v["OutputName"] == "Repeat Item") == (v["OutputUUID"] == repeat_id)
+            obj = outputs[v["OutputUUID"]]
+        else:
+            assert v["Type"] == "Variable" and v["VariableName"] != "Repeat Item"
+            obj = variables.get(v["VariableName"])
         for prop in v.get("Aggrandizements", []):
             if prop["Type"] == "WFPropertyVariableAggrandizement":
                 key = prop["PropertyUserInfo"]["WFLinkEntityContentPropertyUserInfoPropertyIdentifier"]
@@ -62,8 +76,6 @@ def simulate(actions, alarms, choice="08:40", custom=None):
         op = action.removeprefix("is.workflow.actions.")
         group = groups.get(p.get("GroupingIdentifier"))
         mode = p.get("WFControlFlowMode")
-        if action.startswith(CLOCK):
-            assert p["AppIntentDescriptor"]["BundleIdentifier"] == "com.apple.clock"
         if op == "choosefrommenu":
             if mode == 0:
                 assert choice in p["WFMenuItems"]
@@ -95,13 +107,18 @@ def simulate(actions, alarms, choice="08:40", custom=None):
                 result = [a for a in result if a[key] == value]
         elif op == "repeat.each":
             if mode == 0:
+                repeat_id = p["UUID"]
+                assert repeat_id and repeat_id not in outputs
                 items = iter(resolve(p["WFInput"]))
             item = next(items, None)
             if item is not None:
-                variables["Repeat Item"] = item
+                outputs[repeat_id] = item
                 pc = group[0] + 1
             else:
+                outputs.pop(repeat_id, None)
+                repeat_id = None
                 pc = group[-1] + 1
+            continue  # The loop's UUID carries the current alarm, not the list.
         elif op == "conditional":
             if mode == 0:
                 value = resolve(p["WFInput"]["Variable"])

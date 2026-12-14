@@ -50,8 +50,10 @@ LABEL = "Будильник"
 
 
 def clock_action(intent, **params):
-    # Для Find Alarms имя дескриптора совпадает со старым SiriKit ID.
-    descriptor = "MTGetAlarmsIntent" if intent == "GetAlarms" else intent + "Intent"
+    # Find Alarms is an entity query. MTGetAlarmsIntent is only its legacy
+    # workflow identifier. Using it in the descriptor makes the action unknown.
+    descriptor = {"GetAlarms": "AlarmEntity", "ToggleAlarm": "ToggleAlarmIntent",
+                  "CreateAlarm": "CreateAlarmIntent"}[intent]
     return act("com.apple.mobiletimer-framework.MobileTimerIntents.MT" + intent + "Intent", {
         **params, "AppIntentDescriptor": {**CLOCK, "AppIntentIdentifier": descriptor}})
 
@@ -74,14 +76,20 @@ def alarm_body(t):
                 "WFDateFormat": "HH:mm", "WFLocale": "en_US_POSIX"})]
 
 
-def variable(name, number_property=None):
-    value = {"Type": "Variable", "VariableName": name}
+def variable(name):
+    return {"WFSerializationType": "WFTextTokenAttachment",
+            "Value": {"Type": "Variable", "VariableName": name}}
+
+
+def alarm_item(loop_output, number_property=None):
+    # Link the actual repeat output, independently of the device language.
+    item = ref(loop_output, "Repeat Item")
     if number_property:
-        value["Aggrandizements"] = [
+        item["Value"]["Aggrandizements"] = [
             {"Type": "WFPropertyVariableAggrandizement", "PropertyName": number_property,
              "PropertyUserInfo": {"WFLinkEntityContentPropertyUserInfoPropertyIdentifier": number_property}},
             {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": "WFNumberContentItem"}]
-    return {"WFSerializationType": "WFTextTokenAttachment", "Value": value}
+    return item
 
 
 def condition(group, mode, subject=None, **comparison):
@@ -100,8 +108,8 @@ def alarm_actions():
     return actions + alarm_for_time(tokentext(selected, "Menu Result"))
 
 
-def alarm_for_time(selected_time, *, continue_after_alarm=False):
-    """Общий поиск для меню Часов и для уже выбранного в виджете HH:mm."""
+def alarm_lookup(selected_time):
+    """Read-only Clock query shared by setup checks, demo and live choices."""
     split, hour, minute, found = U(), U(), U(), U()
     actions = [act("is.workflow.actions.text.split", {
         "UUID": split, "text": selected_time,
@@ -120,25 +128,31 @@ def alarm_for_time(selected_time, *, continue_after_alarm=False):
             "WFContentPredicateBoundedDate": False, "WFActionParameterFilterPrefix": 1,
             "WFActionParameterFilterTemplates": filters}}))
 
+    return actions, ref(found, "Alarms")
+
+
+def alarm_for_time(selected_time, *, continue_after_alarm=False):
+    """Общий поиск для меню Часов и для уже выбранного в виджете HH:mm."""
+    actions, found = alarm_lookup(selected_time)
     # Если среди старых дублей уже есть включённый, выходим без изменений.
     # Иначе включаем только один. Переключение on/off и удаление не используем.
-    loop, once, enabled, reuse = U(), U(), U(), U()
+    loop, item, once, enabled, reuse = U(), U(), U(), U(), U()
     candidate = "Найденный будильник"
     active = "Уже включён"
     skip = U()
     # В панели после обработки будильника есть общий завершающий шаг.
     # Запоминаем любой активный экземпляр, даже если за ним идут отключённые.
     on_enabled = (act("is.workflow.actions.setvariable", {
-        "WFVariableName": active, "WFInput": variable("Repeat Item")})
+        "WFVariableName": active, "WFInput": alarm_item(item)})
         if continue_after_alarm else act("is.workflow.actions.exit", {}))
     actions += [
         act("is.workflow.actions.repeat.each", {"GroupingIdentifier": loop, "WFControlFlowMode": 0,
-                                               "WFInput": ref(found, "Alarms")}),
-        condition(once, 0, variable("Repeat Item", "repeats"), WFCondition=4, WFNumberValue=0),
-        condition(enabled, 0, variable("Repeat Item", "enabled"), WFCondition=4, WFNumberValue=1),
+                                               "UUID": item, "WFInput": found}),
+        condition(once, 0, alarm_item(item, "repeats"), WFCondition=4, WFNumberValue=0),
+        condition(enabled, 0, alarm_item(item, "enabled"), WFCondition=4, WFNumberValue=1),
         on_enabled,
         condition(enabled, 2),
-        act("is.workflow.actions.setvariable", {"WFVariableName": candidate, "WFInput": variable("Repeat Item")}),
+        act("is.workflow.actions.setvariable", {"WFVariableName": candidate, "WFInput": alarm_item(item)}),
         condition(once, 2),
         act("is.workflow.actions.repeat.each", {"GroupingIdentifier": loop, "WFControlFlowMode": 2}),
     ]

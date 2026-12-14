@@ -7,7 +7,7 @@ from datetime import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from make_clock_shortcuts import alarm_for_time
+from make_clock_shortcuts import alarm_for_time, alarm_lookup
 from make_qa_panel import P, SCRIPTABLE, panel_workflow
 
 
@@ -26,16 +26,31 @@ def prepare(wf):
                                           "gettext", SCRIPTABLE + "RefreshAllWidgetsIntent"]
     assert all(op != "returntohomescreen" for op, _ in steps)
     assert steps[-1][0] == "conditional" and steps[-1][1]["WFControlFlowMode"] == 2
-    # verify-alarm.py exercises the shared lookup. Compare its complete structure, then stub it.
-    i = next(i for i, (op, _) in enumerate(steps) if op == "text.split")
-    token = steps[i][1]["text"]
-    clock = alarm_for_time(token, continue_after_alarm=True)
-    assert normalized(actions[i:i+len(clock)]) == normalized(clock)
-    steps[i:i+len(clock)] = [("clock", {"time": token})]
+    # Check the signed descriptor independently of the generator. A legacy
+    # workflow ID in AppIntentDescriptor imported as "Unknown Action".
+    finds = [p for op, p in steps if op.endswith(".MTGetAlarmsIntent")]
+    for p in finds:
+        desc = p["AppIntentDescriptor"]
+        assert (desc["BundleIdentifier"], desc["AppIntentIdentifier"]) == ("com.apple.clock", "AlarmEntity"), desc
+    assert len(finds) == 3
+    # verify-alarm.py exercises the write policy. Verify each complete block
+    # before simulating reads and writes as distinct events.
+    splits = [i for i, (op, _) in enumerate(steps) if op == "text.split"]
+    assert len(splits) == 3
+    for i in reversed(splits):
+        token = steps[i][1]["text"]
+        if i == splits[-1]:
+            clock = alarm_for_time(token, continue_after_alarm=True)
+            replacement = ("clock", {"time": token})
+        else:
+            clock, _ = alarm_lookup(token)
+            replacement = ("lookup", {"time": token, "UUID": steps[i+len(clock)-1][1]["UUID"]})
+        assert normalized(actions[i:i+len(clock)]) == normalized(clock)
+        steps[i:i+len(clock)] = [replacement]
     return steps
 
 
-def simulate(steps, choice, answer=None, profiles=()):
+def simulate(steps, choice, answer=None, profiles=(), matches=0):
     out, trace, active, result = {}, [], [], None
     incoming = "" if choice == "ready" else "opaque"
 
@@ -47,9 +62,13 @@ def simulate(steps, choice, answer=None, profiles=()):
             return out[v["OutputUUID"]]
         assert token["WFSerializationType"] == "WFTextTokenString"
         s = v["string"]
-        for key, ref in v["attachmentsByRange"].items():
-            assert key == "{%d, 1}" % s.index("\ufffc")
-            s = s.replace("\ufffc", incoming if ref["Type"] == "ExtensionInput" else out[ref["OutputUUID"]])
+        slots = v["attachmentsByRange"]
+        assert len(slots) == s.count("\ufffc")
+        for pos in reversed([i for i, ch in enumerate(s) if ch == "\ufffc"]):
+            offset = len(s[:pos].encode("utf-16-le")) // 2
+            ref = slots["{%d, 1}" % offset]
+            value = incoming if ref["Type"] == "ExtensionInput" else out[ref["OutputUUID"]]
+            s = s[:pos] + str(value) + s[pos+1:]
         return s
 
     for op, p in steps:
@@ -98,6 +117,9 @@ def simulate(steps, choice, answer=None, profiles=()):
         elif op == "format.date":
             assert p["WFDateFormatStyle"] == "Custom" and p["WFDateFormat"] == "HH:mm"
             result = time.fromisoformat(resolve(p["WFDate"])).strftime("%H:%M")
+        elif op == "lookup":
+            trace.append("lookup/" + resolve(p["time"]))
+            result = [object() for _ in range(matches)]
         elif op == "clock":
             trace.append("alarm/" + resolve(p["time"]))
         elif op == "timer.start":
@@ -134,15 +156,21 @@ def check(wf):
     steps = prepare(wf)
     def run(*args, **kwargs):
         return simulate(steps, *args, **kwargs)
-    message, = run("ready")
-    assert "QuickActions" in message
+    for count in (0, 1, 3):
+        read, message = run("ready", matches=count)
+        assert read == "lookup/08:40"
+        assert "QuickActions" in message and "08:40" in message and f"— {count}." in message
     profiles = ["Office", "Happ Plus", "Sota Connect"]
     groups = {"alarm": "08:00 08:40 09:30 18:00 19:00 20:00 21:00 22:00 23:00".split(),
               "timer": "5 10 15 20 25 30 45 60 90".split(), "vpn": profiles[1:]}
     for group, presets in groups.items():
         for value in presets + ["other"]:
             route = group + "/" + value
-            message, = run("demo/" + route)
+            if group == "alarm" and value != "other":
+                read, message = run("demo/" + route, matches=2)
+                assert read == "lookup/" + value and "— 2." in message
+            else:
+                message, = run("demo/" + route)
             assert "Ничего не изменено" in message and (value if value != "other" else "ручной выбор") in message
             if value != "other":
                 assert run(route, profiles=profiles) == [route]
@@ -162,7 +190,7 @@ def check(wf):
     for invalid in ("", "expired", "timer/0", "timer/100", "alarm/08:41", "alarm/08:40\n", "vpn/Office"):
         message, = run(invalid, profiles=profiles)
         assert "устарел" in message
-    print("QA Panel passed: 23 live/demo routes, custom inputs, exact VPN matching, cancellation, unknowns and no forced Home.")
+    print("QA Panel passed: 23 live/demo routes, read-only Clock queries, custom inputs, VPN matching, cancellation and no forced Home.")
 
 
 check(panel_workflow())

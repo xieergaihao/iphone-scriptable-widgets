@@ -5,7 +5,7 @@ from contextlib import contextmanager
 
 from assistant_text import tokens
 from make_clock_shortcuts import (
-    ALARMS, TIMERS, U, act, alarm_body, alarm_for_time, build, condition, ref, text, timer, workflow
+    ALARMS, TIMERS, U, act, alarm_body, alarm_for_time, alarm_lookup, build, condition, ref, text, timer, workflow
 )
 from make_vpn_shortcut import find_vpn, select_one, toggle
 
@@ -70,8 +70,23 @@ def panel_workflow():
     choice = add("gettext", "Text", WFTextActionText=tokens(ref(result, "Result")))
     rows.append(act(SCRIPTABLE + "RefreshAllWidgetsIntent", {"ShowWhenRun": False}))
 
+    # Use the actual Clock lookup before reporting success. No create/enable
+    # actions exist in these checks, even when there are zero matches.
+    def check_clock(selected_time, message):
+        lookup, found = alarm_lookup(selected_time)
+        rows.extend(lookup)
+        count = add("count", "Count", Input=found, WFCountType="Items")
+        stop(tokens(message, "\nСовпадений в «Часах» по времени и метке «Будильник» — ", count,
+                    ". Ничего не изменено."))
+
+    allowed = "|".join(re.escape(t) for t in ALARMS if t != "Другое…")
     with when(choice, 4, WFConditionalActionString="ready"):
-        stop("Связь с QuickActions есть. Для выбора открой виджет на домашнем экране.")
+        check_clock(text("08:40"), "QuickActions · Проверка 08:40")
+
+    with when(matches(r"\Ademo/alarm/(?:" + allowed + r")\z")):
+        at = add("text.replace", "Updated Text", WFInput=tokens(choice),
+                 WFReplaceTextFind="demo/alarm/", WFReplaceTextReplace="")
+        check_clock(tokens(at), at)
 
     with route(matches(r"\Ademo/")):
         label = choice
@@ -80,10 +95,9 @@ def panel_workflow():
                         WFReplaceTextFind="demo/" + prefix + "/", WFReplaceTextReplace=replacement)
         label = add("text.replace", "Updated Text", WFInput=tokens(label),
                     WFReplaceTextFind="other", WFReplaceTextReplace="ручной выбор")
-        rows.append(act(P + "showresult", {"Text": tokens(label, "\nПроверка прошла. Ничего не изменено.")}))
+        rows.append(act(P + "showresult", {"Text": tokens(label, "\nВыбор получен. Ничего не изменено.")}))
 
     # Share the exact one-off alarm lookup, including the enabled/duplicate path.
-    allowed = "|".join(re.escape(t) for t in ALARMS if t != "Другое…")
     with route(matches(r"\Aalarm/(?:" + allowed + r"|other)\z")):
         group, selected = U(), U()
         rows.append(condition(group, 0, choice, WFCondition=4, WFConditionalActionString="alarm/other"))
