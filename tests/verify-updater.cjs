@@ -37,7 +37,10 @@ async function update(initial = {}, failure, choice, setting, interactive=true) 
   const local = {
     documentsDirectory: () => '/local',
     fileExists: name => Object.hasOwn(state, name),
-    readString: name => state[name],
+    readString(name) {
+      if (name === failure) throw new Error('unavailable');
+      return state[name];
+    },
     remove(name) { assert.equal(name, session); delete state[name]; },
     joinPath: (_, name) => name,
     writeString(name, value) { state[name] = value; }
@@ -52,16 +55,22 @@ async function update(initial = {}, failure, choice, setting, interactive=true) 
     }
   }
   let report, url;
+  const sheets = [];
   await vm.runInNewContext('(async()=>{\n' + updater + '\n})()', {
     FileManager: { iCloud: () => cloud, local: () => local },
     module: { filename: 'Updater.js' }, Request, config: { runsInApp: choice !== undefined },
-    Device: { systemVersion: () => '27.2' },
+    Device: { systemVersion: () => '27.2' }, UUID: { string: () => 'unused' },
     ListWidget: class { addStack(){ return interactive ? {setAction(){}} : {}; } },
-    Alert: class { addAction() {} addCancelAction() {} async presentSheet() { return answers.shift(); } },
-    Safari: { open(value) { url = value; } },
+    Alert: class {
+      constructor() { this.actions = []; }
+      addAction(name) { this.actions.push(name); }
+      addCancelAction() {}
+      async presentSheet() { sheets.push(this); return answers.shift(); }
+    },
+    Safari: { open(value) { assert.equal(url, undefined); url = value; } },
     Script: { setShortcutOutput(value) { report = value; }, complete() {} }
   });
-  return { files, writes, report, url, setting: state[pref], session:state[session], installed: JSON.parse(state['updater-state.json']).sha };
+  return { files, writes, report, url, sheets, setting: state[pref], session:state[session], installed: JSON.parse(state['updater-state.json']).sha };
 }
 
 (async () => {
@@ -70,6 +79,30 @@ async function update(initial = {}, failure, choice, setting, interactive=true) 
     assert.equal(decodeURIComponent(result.url), 'https://raw.githubusercontent.com/xieergaihao/iphone-scriptable-widgets/'+sha+'/Shortcuts/'+name+'.shortcut');
   }
   assert.equal((await update({},undefined,-1)).url, undefined);
+  for (const [before, interactive, name] of [
+    ['panel-v1', true, 'QA Panel'], ['demo-v1', true, 'QA Panel'],
+    ['0', true, 'QA Alarm'], ['1', true, 'QA Alarm'], [undefined, true, 'QA Alarm'],
+    ['panel-v1', false, 'QA Alarm']
+  ]) {
+    const result = await update({}, undefined, 0, before, interactive);
+    assert.equal(result.sheets.length, 1);
+    const [menu] = result.sheets;
+    assert.equal(menu.actions[0], 'Обновить будильник');
+    assert.ok(menu.message.includes('«'+name+'»') && menu.message.includes('«Заменить»'));
+    assert.equal(result.url, 'https://raw.githubusercontent.com/xieergaihao/iphone-scriptable-widgets/'+sha+'/Shortcuts/'+encodeURIComponent(name)+'.shortcut');
+    assert.equal(result.setting, before);
+    assert.equal(result.session, 'pending');
+  }
+  const fallback = await update({}, undefined, [4,4], 'panel-v1');
+  assert.equal(fallback.sheets[1].actions[4], 'Скачать QA Alarm');
+  assert.ok(fallback.url.endsWith('/Shortcuts/QA%20Alarm.shortcut'));
+  assert.equal(fallback.setting, 'panel-v1');
+  assert.equal(fallback.session, 'pending');
+  const unreadable = await update({}, 'qa-desktop-menu.txt', -1, 'panel-v1');
+  assert.deepEqual(unreadable.sheets[0].actions.slice(0,2), ['Скачать QA Panel', 'Скачать QA Alarm']);
+  assert.equal(unreadable.url, undefined);
+  assert.equal(unreadable.session, 'pending');
+  assert.equal(unreadable.setting, 'panel-v1');
   const download = await update({}, undefined, [4, 0]);
   assert.equal(decodeURIComponent(download.url), 'https://raw.githubusercontent.com/xieergaihao/iphone-scriptable-widgets/'+sha+'/Shortcuts/QA Panel.shortcut');
   assert.equal(download.setting, undefined);

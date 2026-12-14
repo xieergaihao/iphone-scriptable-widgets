@@ -1,4 +1,4 @@
-// Updater v5.5: ставит свежие скрипты из GitHub.
+// Updater v5.6: ставит свежие скрипты из GitHub.
 // Находит скрипт по содержимому, а не только по имени:
 // если QuickActions у тебя лежит как «Untitled Script», обновит его.
 // Историю расходов не трогает.
@@ -135,7 +135,7 @@ function downloadShortcut(name) {
   Safari.open(RAW + "Shortcuts/" + encodeURIComponent(name) + ".shortcut");
 }
 
-async function desktopMenuSettings() {
+function readPanelSettings() {
   const local = FileManager.local();
   const path = local.joinPath(local.documentsDirectory(), "qa-desktop-menu.txt");
   const session = local.joinPath(local.documentsDirectory(), "qa-panel-v1.json");
@@ -143,12 +143,22 @@ async function desktopMenuSettings() {
   let supported = false;
   try {
     supported = fm.fileExists(installed) && fm.readString(installed).includes('const SESSION = "qa-panel-v1.json"') &&
-      parseInt(Device.systemVersion(), 10) >= 17 && typeof new ListWidget().addStack().setAction === "function";
+      parseInt(Device.systemVersion(), 10) >= 17 && typeof UUID !== "undefined" &&
+      typeof new ListWidget().addStack().setAction === "function";
   } catch (_) {}
+  let current = null;
+  try {
+    current = local.fileExists(path) ? local.readString(path) : "0";
+  } catch (_) {}
+  const usesPanel = supported && ["panel-v1", "demo-v1"].includes(current);
+  return { local, path, session, current, supported, usesPanel };
+}
+
+async function desktopMenuSettings({ local, path, session, current, supported, usesPanel }) {
   const menu = new Alert();
   menu.title = "Меню внутри виджета";
-  const current = local.fileExists(path) ? local.readString(path) : "0";
-  const status = current === "demo-v1" ? "Тест." : current === "panel-v1" ? "Включено." : "Выключено.";
+  const status = current === null ? "Не удалось прочитать режим." :
+    current === "demo-v1" ? "Тест." : current === "panel-v1" ? "Включено." : "Выключено.";
   menu.message = status + (supported
     ? " Добавь QA Panel в «Команды». Для проверки выбери тест и дождись пометки «тест» на кнопках. Старые кнопки ещё могут сработать."
     : " Проверь обновление QuickActions, имя скрипта, iOS 17+ и Scriptable 1.8+.");
@@ -158,10 +168,12 @@ async function desktopMenuSettings() {
     menu.addAction("Включить");
   }
   menu.addAction("Вернуть прямой запуск");
+  if (usesPanel) menu.addAction("Скачать QA Alarm");
   menu.addCancelAction("Отмена");
   const choice = await menu.presentSheet();
   if (choice < 0) return;
   if (supported && choice === 0) return downloadShortcut("QA Panel");
+  if (usesPanel && choice === 4) return downloadShortcut("QA Alarm");
   const next = supported ? [null, "demo-v1", "panel-v1", "0"][choice] : "0";
   if (!next || current === next) return;
   if (local.fileExists(session)) local.remove(session);
@@ -169,20 +181,28 @@ async function desktopMenuSettings() {
 }
 
 if (config.runsInApp) {
+  // Встроенное меню передаёт выбранное время в QA Panel. При прямом
+  // запуске время выбирают в самой QA Alarm. Скачивание не меняет режим.
+  const panel = readPanelSettings();
+  const alarm = panel.usesPanel ? "QA Panel" : "QA Alarm";
+  const unknown = panel.current === null && panel.supported;
   const a = new Alert();
-  a.title = "Обновление";
+  a.title = "Updater 5.6";
   a.message = text +
     "\n\n↑ обновлён · + установлен · = без изменений" +
-    "\n\nКоманды добавляются отдельно. При обновлении выбери «Заменить».";
-  const names = ["QA Alarm", "QA VPN", "Перевод экрана", "Ответ голосом"];
-  names.forEach(name => a.addAction("Скачать " + name));
+    (unknown ? "\n\nРежим неизвестен. Для меню в виджете выбери QA Panel." :
+      "\n\nБудильник использует «" + alarm + "». В «Командах» выбери «Заменить».");
+  const names = [alarm, "QA VPN", "Перевод экрана", "Ответ голосом"];
+  if (unknown) names.unshift("QA Panel");
+  names.forEach((name, i) => a.addAction(i === 0 && !unknown
+    ? "Обновить будильник" : "Скачать " + name));
   a.addAction("Меню внутри виджета");
   a.addCancelAction("Готово");
   const choice = await a.presentSheet();
   if (choice >= 0 && choice < names.length) {
     downloadShortcut(names[choice]);
   } else if (choice === names.length) {
-    await desktopMenuSettings();
+    await desktopMenuSettings(panel);
   }
 } else {
   Script.setShortcutOutput(text);
