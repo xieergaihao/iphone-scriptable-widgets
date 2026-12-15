@@ -69,11 +69,25 @@ def timer_body(t):
 def alarm_body(t):
     if t != "Другое…":
         return [act("is.workflow.actions.gettext", {"WFTextActionText": text(t)})]
-    a = U()
-    return [act("is.workflow.actions.ask", {"UUID": a, "WFAskActionPrompt": "Во сколько?", "WFInputType": "Time"}),
-            act("is.workflow.actions.format.date", {
-                "WFDate": ref(a, "Provided Input"), "WFDateFormatStyle": "Custom",
-                "WFDateFormat": "HH:mm", "WFLocale": "en_US_POSIX"})]
+    picked, formatted, valid, missing = U(), U(), U(), U()
+    # WFDate is a date text field. A bare attachment can lose the chosen
+    # time. Keep the native picker and return plain HH:mm, like a preset.
+    return [
+        act("is.workflow.actions.ask", {
+            "UUID": picked, "WFAskActionPrompt": "На какое время поставить будильник?", "WFInputType": "Time"}),
+        act("is.workflow.actions.format.date", {
+            "UUID": formatted, "WFDate": tokentext(picked, "Provided Input"),
+            "WFDateFormatStyle": "Custom", "WFDateFormat": "HH:mm", "WFLocale": "en_US_POSIX"}),
+        act("is.workflow.actions.text.match", {
+            "UUID": valid, "text": tokentext(formatted, "Formatted Date"),
+            "WFMatchTextPattern": r"\A(?:[01][0-9]|2[0-3]):[0-5][0-9]\z", "WFMatchTextCaseSensitive": True}),
+        condition(missing, 0, ref(valid, "Matches"), WFCondition=101),
+        act("is.workflow.actions.showresult", {"Text": text("Время не распознано. Будильник не изменён.")}),
+        act("is.workflow.actions.exit", {}),
+        condition(missing, 2),
+        act("is.workflow.actions.gettext", {
+            "UUID": U(), "WFTextActionText": tokentext(formatted, "Formatted Date")}),
+    ]
 
 
 def variable(name):

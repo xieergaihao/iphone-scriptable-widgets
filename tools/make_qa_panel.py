@@ -79,13 +79,25 @@ def panel_workflow():
         stop(tokens(message, "\nСовпадений в «Часах» по времени и метке «Будильник» — ", count,
                     ". Ничего не изменено."))
 
+    def alarm_time(prefix):
+        # Both demo and live use the same picker, formatter and validation.
+        group, selected = U(), U()
+        rows.append(condition(group, 0, choice, WFCondition=4, WFConditionalActionString=prefix + "other"))
+        rows.extend(alarm_body("Другое…"))
+        rows.append(condition(group, 1))
+        add("text.replace", "Updated Text", WFInput=tokens(choice),
+            WFReplaceTextFind=prefix, WFReplaceTextReplace="")
+        end = condition(group, 2)
+        end["WFWorkflowActionParameters"]["UUID"] = selected
+        rows.append(end)
+        return ref(selected, "If Result")
+
     allowed = "|".join(re.escape(t) for t in ALARMS if t != "Другое…")
     with when(choice, 4, WFConditionalActionString="ready"):
         check_clock(text("08:40"), "QuickActions · Проверка 08:40")
 
-    with when(matches(r"\Ademo/alarm/(?:" + allowed + r")\z")):
-        at = add("text.replace", "Updated Text", WFInput=tokens(choice),
-                 WFReplaceTextFind="demo/alarm/", WFReplaceTextReplace="")
+    with when(matches(r"\Ademo/alarm/(?:" + allowed + r"|other)\z")):
+        at = alarm_time("demo/alarm/")
         check_clock(tokens(at), at)
 
     with route(matches(r"\Ademo/")):
@@ -99,16 +111,8 @@ def panel_workflow():
 
     # Share the exact one-off alarm lookup, including the enabled/duplicate path.
     with route(matches(r"\Aalarm/(?:" + allowed + r"|other)\z")):
-        group, selected = U(), U()
-        rows.append(condition(group, 0, choice, WFCondition=4, WFConditionalActionString="alarm/other"))
-        rows.extend(alarm_body("Другое…"))
-        rows.append(condition(group, 1))
-        add("text.replace", "Updated Text", WFInput=tokens(choice),
-            WFReplaceTextFind="alarm/", WFReplaceTextReplace="")
-        end = condition(group, 2)
-        end["WFWorkflowActionParameters"]["UUID"] = selected
-        rows.append(end)
-        rows.extend(alarm_for_time(tokens(ref(selected, "If Result")), continue_after_alarm=True))
+        at = alarm_time("alarm/")
+        rows.extend(alarm_for_time(tokens(at), continue_after_alarm=True))
 
     presets = ["5"] + [t.split()[0] for t in TIMERS if t != "Другое…"]
     with route(matches(r"\Atimer/(?:" + "|".join(presets) + r")\z")):

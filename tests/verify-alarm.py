@@ -7,6 +7,7 @@ permissions or establish compatibility with an individual iOS release.
 """
 import os
 import plistlib
+import re
 import runpy
 import sys
 from datetime import time
@@ -29,11 +30,12 @@ def alarm(at="08:40", enabled=False, repeats=False, label=LABEL):
     return dict(hours=t.hour, minutes=t.minute, label=label, enabled=enabled, repeats=repeats)
 
 
-def simulate(actions, alarms, choice="08:40", custom=None):
+def simulate(actions, alarms, choice="08:40", custom=None, *, bad_format=None):
     """Resolve action outputs, control-flow groups and Clock changes in memory."""
     outputs, variables, changes, groups = {}, {}, [], {}
     steps = [(a["WFWorkflowActionIdentifier"], a["WFWorkflowActionParameters"]) for a in actions]
-    repeat_id = None
+    repeat_id = picker_id = formatted_id = None
+    rejection = None
     for i, (action, p) in enumerate(steps):
         if action.startswith(CLOCK):
             desc = p["AppIntentDescriptor"]
@@ -86,11 +88,30 @@ def simulate(actions, alarms, choice="08:40", custom=None):
             result = resolve(p["WFTextActionText"])
         elif op == "ask":
             assert p["WFInputType"] == "Time"
+            picker_id = p["UUID"]
+            if custom is None:  # Cancel the time picker.
+                return changes
             result = time.fromisoformat(custom)
         elif op == "format.date":
             assert p["WFDateFormatStyle"] == "Custom" and p["WFDateFormat"] == "HH:mm"
-            result = resolve(p["WFDate"]).strftime("%H:%M")
+            assert p["WFLocale"] == "en_US_POSIX"
+            # Native Format Date needs a date text field. A bare attachment
+            # resolved in this simulator but left Shortcuts with an empty date.
+            date = p["WFDate"]
+            assert date["WFSerializationType"] == "WFTextTokenString", date
+            assert picker_id and date["Value"]["string"] == "\ufffc"
+            assert date["Value"]["attachmentsByRange"] == {"{0, 1}": {
+                "Type": "ActionOutput", "OutputName": "Provided Input", "OutputUUID": picker_id}}, date
+            formatted_id = p["UUID"]
+            result = resolve(date).strftime("%H:%M") if bad_format is None else bad_format
+        elif op == "text.match":
+            assert formatted_id and p["WFMatchTextCaseSensitive"]
+            assert p["text"]["Value"]["attachmentsByRange"]["{0, 1}"]["OutputUUID"] == formatted_id
+            result = re.search(p["WFMatchTextPattern"].replace(r"\z", r"\Z"), resolve(p["text"]))
+        elif op == "showresult":
+            rejection = resolve(p["Text"])
         elif op == "text.split":
+            assert bad_format is None, "Invalid picker output reached the alarm lookup"
             assert p["WFTextSeparator"] == "Custom"
             result = resolve(p["text"]).split(p["WFTextCustomSeparator"])
         elif op == "getitemfromlist":
@@ -123,8 +144,9 @@ def simulate(actions, alarms, choice="08:40", custom=None):
             if mode == 0:
                 value = resolve(p["WFInput"]["Variable"])
                 op_id = p["WFCondition"]
-                assert op_id in (4, 100)
-                if not (value is not None if op_id == 100 else value == p["WFNumberValue"]):
+                assert op_id in (4, 100, 101)
+                passes = value == p["WFNumberValue"] if op_id == 4 else (value is not None) == (op_id == 100)
+                if not passes:
                     pc = group[1] + 1
             elif mode == 1:
                 pc = group[-1] + 1
@@ -146,6 +168,10 @@ def simulate(actions, alarms, choice="08:40", custom=None):
             raise AssertionError("Unexpected action: " + action)
         if "UUID" in p:
             outputs[p["UUID"]] = result
+    if bad_format is not None:
+        assert rejection == "Время не распознано. Будильник не изменён."
+    else:
+        assert rejection is None
     return changes
 
 
@@ -153,8 +179,9 @@ def check(workflow):
     actions = workflow["WFWorkflowActions"]
     choices = actions[0]["WFWorkflowActionParameters"]["WFMenuItems"]
     assert "08:40" in choices and CUSTOM in choices
-    for choice, custom in [(s, None) for s in choices if s != CUSTOM] + [
-            (CUSTOM, t) for t in ("00:00", "00:07", "08:40", "12:04", "23:59")]:
+    presets = [(s, None) for s in choices if s != CUSTOM]
+    picker = [(CUSTOM, f"{h:02d}:{m:02d}") for h in range(24) for m in range(60)]
+    for choice, custom in presets + picker:
         at = custom or choice
         alarms = []
         assert simulate(actions, alarms, choice, custom) == ["create"]
@@ -163,6 +190,16 @@ def check(workflow):
         alarms[0]["enabled"] = False
         assert simulate(actions, alarms, choice, custom) == ["enable"]
         assert alarms == [alarm(at, enabled=True)]
+
+    alarms = [alarm("07:23"), alarm("07:23"), alarm("07:24")]
+    assert simulate(actions, alarms, CUSTOM) == []
+    for malformed in ("", "7:23", "24:00", "07:60", "07:23 PM", "07:23\n", "2026-12-15 07:23"):
+        assert simulate(actions, alarms, CUSTOM, "07:23", bad_format=malformed) == []
+    assert alarms == [alarm("07:23"), alarm("07:23"), alarm("07:24")]
+    assert simulate(actions, alarms, CUSTOM, "07:23") == ["enable"]
+    assert simulate(actions, alarms, CUSTOM, "07:23") == []
+    assert len(alarms) == 3 and sum(a["enabled"] for a in alarms[:2]) == 1
+    assert alarms[2] == alarm("07:24")
 
     for i in range(3):
         alarms = [alarm(enabled=j == i) for j in range(3)]
@@ -178,7 +215,7 @@ def check(workflow):
         alarms = [a.copy() for a in others] + ([alarm()] if exists else [])
         assert simulate(actions, alarms) == (["enable"] if exists else ["create"])
         assert alarms == others + [alarm(enabled=True)]
-    print("QA Alarm checks passed: presets, custom time, duplicates, recurring and unrelated alarms.")
+    print("QA Alarm checks passed: presets, 1,440 picker times, malformed input, cancellation, duplicates and recurring alarms.")
 
 
 if __name__ == "__main__":
@@ -190,7 +227,7 @@ if __name__ == "__main__":
     clock = next(i for i, a in enumerate(actions) if a["WFWorkflowActionIdentifier"].endswith(".text.split"))
     selected = actions[clock]["WFWorkflowActionParameters"]["text"]
     actions[clock:] = generator["alarm_for_time"](selected, continue_after_alarm=True)
-    assert all(not a["WFWorkflowActionIdentifier"].endswith(".exit") for a in actions)
+    assert all(not a["WFWorkflowActionIdentifier"].endswith(".exit") for a in actions[clock:])
     check(panel)
     for decoded in sys.argv[1:]:
         check(plistlib.loads(Path(decoded).read_bytes()))

@@ -26,6 +26,16 @@ def prepare(wf):
                                           "gettext", SCRIPTABLE + "RefreshAllWidgetsIntent"]
     assert all(op != "returntohomescreen" for op, _ in steps)
     assert steps[-1][0] == "conditional" and steps[-1][1]["WFControlFlowMode"] == 2
+    # A generic attachment resolves in a Python mock but is not a native date field.
+    date_steps = [i for i, (op, _) in enumerate(steps) if op == "format.date"]
+    for i in date_steps:
+        op, picker = steps[i-1]
+        assert op == "ask" and picker["WFInputType"] == "Time"
+        date = steps[i][1]["WFDate"]
+        assert date["WFSerializationType"] == "WFTextTokenString", date
+        assert date["Value"] == {"string": "\ufffc", "attachmentsByRange": {"{0, 1}": {
+            "Type": "ActionOutput", "OutputUUID": picker["UUID"], "OutputName": "Provided Input"}}}
+    assert len(date_steps) == 2  # demo and live
     # Check the signed descriptor independently of the generator. A legacy
     # workflow ID in AppIntentDescriptor imported as "Unknown Action".
     finds = [p for op, p in steps if op.endswith(".MTGetAlarmsIntent")]
@@ -50,7 +60,7 @@ def prepare(wf):
     return steps
 
 
-def simulate(steps, choice, answer=None, profiles=(), matches=0):
+def simulate(steps, choice, answer=None, profiles=(), matches=0, bad_format=None):
     out, trace, active, result = {}, [], [], None
     incoming = "" if choice == "ready" else "opaque"
 
@@ -78,9 +88,12 @@ def simulate(steps, choice, answer=None, profiles=(), matches=0):
                 take = False
                 if all(flag for _, flag in active):
                     v, code = resolve(p["WFInput"]["Variable"]), p["WFCondition"]
-                    assert code in (100, 2, 4)
+                    assert code in (100, 101, 2, 4)
                     want = p.get("WFNumberValue", p.get("WFConditionalActionString"))
-                    take = bool(v) if code == 100 else v > want if code == 2 else v == want
+                    if code in (100, 101):
+                        take = bool(v) == (code == 100)
+                    else:
+                        take = v > want if code == 2 else v == want
                 active.append((group, take))
             else:
                 prior, taken = active.pop()
@@ -116,7 +129,8 @@ def simulate(steps, choice, answer=None, profiles=(), matches=0):
                 return trace
         elif op == "format.date":
             assert p["WFDateFormatStyle"] == "Custom" and p["WFDateFormat"] == "HH:mm"
-            result = time.fromisoformat(resolve(p["WFDate"])).strftime("%H:%M")
+            assert p["WFLocale"] == "en_US_POSIX"
+            result = time.fromisoformat(resolve(p["WFDate"])).strftime("%H:%M") if bad_format is None else bad_format
         elif op == "lookup":
             trace.append("lookup/" + resolve(p["time"]))
             result = [object() for _ in range(matches)]
@@ -166,7 +180,10 @@ def check(wf):
     for group, presets in groups.items():
         for value in presets + ["other"]:
             route = group + "/" + value
-            if group == "alarm" and value != "other":
+            if route == "alarm/other":
+                assert run("demo/" + route) == ["Time"]  # cancel
+                continue
+            if group == "alarm":
                 read, message = run("demo/" + route, matches=2)
                 assert read == "lookup/" + value and "— 2." in message
             else:
@@ -174,8 +191,14 @@ def check(wf):
             assert "Ничего не изменено" in message and (value if value != "other" else "ручной выбор") in message
             if value != "other":
                 assert run(route, profiles=profiles) == [route]
-    for when in ("00:07", "08:40", "23:59"):
+    for when in ("00:00", "00:07", "07:23", "08:40", "12:00", "13:06", "23:59"):
         assert run("alarm/other", when) == ["Time", "alarm/" + when]
+        prompt, read, message = run("demo/alarm/other", when, matches=1)
+        assert prompt == "Time" and read == "lookup/" + when
+        assert when in message and "— 1." in message and "Ничего не изменено" in message
+    for route in ("alarm/other", "demo/alarm/other"):
+        for invalid in ("", "7:23", "24:00", "12:60", "12:04 AM", "08:40\n"):
+            assert run(route, "07:23", bad_format=invalid) == ["Time", "Время не распознано. Будильник не изменён."]
     assert run("timer/other", 17) == ["Number", "timer/17"]
     assert run("alarm/other") == ["Time"] and run("timer/other") == ["Number"]
     for minutes in (0, -1):
